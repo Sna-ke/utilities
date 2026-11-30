@@ -71,19 +71,19 @@ audited_change() {
 # Server commands
 # ---------------------------------------------------------------------------------------------
 
-# portainerctl add-node <name> <private IP>: adds a node whose agent is installed and running to
+# portainerctl add-node <name> <IP>: adds a node whose agent is installed and running to
 # Portainer (asks for the admin password).
 add_node() {
   require_root
   require_role server
-  [[ $# -eq 2 ]] || die "usage: portainerctl add-node <name> <node's private IP>"
+  [[ $# -eq 2 ]] || die "usage: portainerctl add-node <name> <node's IP>"
   local name="$1" address="$2" answer response id
   valid_node_name "${name}" || die "'${name}' isn't a usable name (letters, digits, . _ -)"
   valid_ipv4 "${address}" || die "'${address}' isn't an IPv4 address"
   answer="$(agent_answer "${address}")"
   if [[ ${answer} != "up" ]]; then
     die "the agent at ${address}:${PORTAINER_AGENT_PORT} is ${answer}. On the node: sudo portainerctl status \
-(is the agent running, and does it let in this server's private address, $(config_get PRIVATE_IP)?)"
+(is the agent running, and does it let in this server's address, $(public_address)?)"
   fi
   api_login
   response="$(portainer_api GET /endpoints)" || exit 1
@@ -196,12 +196,12 @@ restore_and_restart() {
 # Node commands
 # ---------------------------------------------------------------------------------------------
 
-# portainerctl set-server [address]: the server's private address changed (it moved): lets only the new
-# one reach the agent. With no address, asks.
+# portainerctl set-server [address]: the server's address changed (it moved): lets only the new one reach
+# the agent. With no address, asks.
 set_server() {
   require_root
   require_role node
-  [[ $# -le 1 ]] || die "usage: portainerctl set-server [server's private IP]"
+  [[ $# -le 1 ]] || die "usage: portainerctl set-server [server's IP]"
   if (($# == 1)); then
     valid_ipv4 "$1" || die "'$1' isn't an IPv4 address"
     PORTAINER_SERVER_IP="$1" audited_change configure_agent_access
@@ -244,11 +244,8 @@ status() {
     printf 'ITEM\tVALUE\n'
     printf 'Role\t%s\n' "${role}"
     printf 'Container\t%s: %s%s\n' "${name}" "${state}" "${image_id:+ ($(container_image "${role}"), ${image_id:7:12})}"
-    if [[ ${readable} == "no" ]]; then
-      printf 'Settings\t(sudo to see)\n'
-    else
-      printf 'Private address\t%s\n' "$(config_get PRIVATE_IP)"
-    fi
+    printf 'Address\t%s\n' "$(public_address)"
+    if [[ ${readable} == "no" ]]; then printf 'Settings\t(sudo to see)\n'; fi
     if [[ ${role} == "server" ]]; then
       printf 'Version\t%s\n' "$(server_version)"
       printf 'Web UI\thttps://%s:%s\n' "$(public_address)" "${PORTAINER_UI_PORT}"
@@ -264,7 +261,7 @@ status() {
         printf 'Last backup\t%s\n' "${backup:+$(when_was "$(stat -c %Y "${backup}")")}"
       fi
     elif [[ ${readable} == "yes" ]]; then
-      printf 'Agent\t%s on %s:%s\n' "$(agent_answer "$(config_get PRIVATE_IP)")" "$(config_get PRIVATE_IP)" "${PORTAINER_AGENT_PORT}"
+      printf 'Agent\t%s on port %s\n' "$(agent_answer 127.0.0.1)" "${PORTAINER_AGENT_PORT}"
       printf 'Server\t%s (the only address let in)\n' "$(config_get SERVER_IP)"
     fi
   } | print_table
@@ -308,24 +305,6 @@ remove() {
   log "Removing the Portainer ${role}"
   audited_change remove_role "${role}"
   note "kept: ${CONFIG_DIR}/portainer.*$([[ ${role} == server ]] && echo ", ${PORTAINER_DATA} and ${PORTAINER_BACKUP_DIR}")"
-  release_private_ip
-}
-
-# Offers to take the private address off this VM (setup's netplan file only), so another VM can have it.
-release_private_ip() {
-  local address prefix interface
-  address="$(config_get PRIVATE_IP)"
-  prefix="$(config_get PRIVATE_PREFIX)"
-  [[ -n ${address} && -f ${PORTAINER_NETPLAN} ]] || return 0
-  if ! confirm "Release the private address ${address} too (to give it to another VM)?"; then
-    note "kept the private address ${address}"
-    return
-  fi
-  interface="$(ip -o -4 addr show | interface_with_address "${address}")"
-  rm -f "${PORTAINER_NETPLAN}"
-  if [[ -n ${interface} ]]; then ip addr del "${address}/${prefix}" dev "${interface}"; fi
-  netplan apply
-  note "released ${address}"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -340,7 +319,7 @@ usage() {
 Usage: portainerctl <command> [arguments]
 
 On the server (control plane)    What it does                                                   Needs sudo
-  add-node <name> <private IP>   add a node whose agent is running (asks the admin password)    yes
+  add-node <name> <IP>           add a node whose agent is running (asks the admin password)    yes
   remove-node <name>             remove a node from Portainer (its containers keep running)     yes
   nodes                          the nodes and whether each is up (asks the admin password)     yes
   allow-ip [address...]          set who may open the web UI (e.g. your new home IP)            yes
@@ -350,7 +329,7 @@ On the server (control plane)    What it does                                   
   init-admin                     create the admin user if setup couldn't                        yes
 
 On a node                        What it does                                                   Needs sudo
-  set-server [private IP]        the server moved: let only its new address reach the agent     yes
+  set-server [IP]                the server moved: let only its new address reach the agent     yes
   set-secret                     replace the agent secret and restart the agent                 yes
 
 On either                        What it does                                                   Needs sudo

@@ -5,7 +5,7 @@
 #
 #   bash portainer/tests/portainer-test.sh
 #
-# What only real VMs can test (Docker, ufw, netplan, Portainer's API, the agent) is listed in
+# What only real VMs can test (Docker, ufw, Portainer's API, the agent) is listed in
 # portainer/README.md under "Testing".
 
 set -Eeuo pipefail
@@ -47,13 +47,13 @@ outcome() {
 # Settings files
 # ---------------------------------------------------------------------------------------------
 
-check "setting: missing file" "" "$(config_get PRIVATE_IP)"
-config_set PRIVATE_IP 10.0.0.1
+check "setting: missing file" "" "$(config_get SERVER_IP)"
+config_set SERVER_IP 203.0.113.9
 config_set ALLOWED_IPS "203.0.113.7 198.51.100.0/24"
-config_set PRIVATE_IP 10.0.0.2
-check "settings: replaced, others kept" $'ALLOWED_IPS=203.0.113.7 198.51.100.0/24\nPRIVATE_IP=10.0.0.2' "$(cat "${PORTAINER_CONFIG}")"
+config_set SERVER_IP 203.0.113.10
+check "settings: replaced, others kept" $'ALLOWED_IPS=203.0.113.7 198.51.100.0/24\nSERVER_IP=203.0.113.10' "$(cat "${PORTAINER_CONFIG}")"
 check "setting: value with spaces" "203.0.113.7 198.51.100.0/24" "$(config_get ALLOWED_IPS)"
-check "setting: a key that's a prefix of another isn't confused" "" "$(config_get PRIVATE)"
+check "setting: a key that's a prefix of another isn't confused" "" "$(config_get SERVER)"
 check "settings file is root-only" "600" "$(stat -c %a "${PORTAINER_CONFIG}")"
 config_set AGENT_SECRET "abc=def" "${PORTAINER_ENV}"
 check "setting: value with =" "abc=def" "$(config_get AGENT_SECRET "${PORTAINER_ENV}")"
@@ -64,10 +64,10 @@ check "setting: no line breaks" "fails" "$(outcome config_set X $'a\nb')"
 # ---------------------------------------------------------------------------------------------
 
 check "ipv4" "ok" "$(outcome valid_ipv4 203.0.113.7)"
-check "ipv4: octet too big" "fails" "$(outcome valid_ipv4 10.0.0.256)"
+check "ipv4: octet too big" "fails" "$(outcome valid_ipv4 198.51.100.2156)"
 check "ipv4: leading zeros aren't octal" "ok" "$(outcome valid_ipv4 10.0.0.08)"
 check "ipv4: too short" "fails" "$(outcome valid_ipv4 10.0.1)"
-check "ipv4: with a prefix" "fails" "$(outcome valid_ipv4 10.0.0.1/24)"
+check "ipv4: with a prefix" "fails" "$(outcome valid_ipv4 203.0.113.10/24)"
 check "source: ipv4" "ok" "$(outcome valid_source 203.0.113.7)"
 check "source: ipv4 range" "ok" "$(outcome valid_source 198.51.100.0/24)"
 check "source: prefix too big" "fails" "$(outcome valid_source 198.51.100.0/33)"
@@ -77,39 +77,12 @@ check "source: a name" "fails" "$(outcome valid_source home.example.com)"
 check "source: Anywhere" "fails" "$(outcome valid_source Anywhere)"
 check "source list" "ok" "$(outcome valid_source_list "203.0.113.7 2001:db8::1")"
 check "source list: one bad" "fails" "$(outcome valid_source_list "203.0.113.7 nope")"
-check "private cidr" "ok" "$(outcome valid_private_cidr 10.0.0.1/24)"
-check "private cidr: no prefix" "fails" "$(outcome valid_private_cidr 10.0.0.1)"
-check "private cidr: /32" "fails" "$(outcome valid_private_cidr 10.0.0.1/32)"
 check "node name" "ok" "$(outcome valid_node_name vps-app-1)"
 check "node name: space" "fails" "$(outcome valid_node_name "vps app")"
 check "node name: starts with a dash" "fails" "$(outcome valid_node_name -vps)"
 check "secret: server-made" "ok" "$(outcome valid_secret "$(printf 'a1%.0s' {1..32})")"
 check "secret: too short" "fails" "$(outcome valid_secret abc123)"
 check "secret: a quote" "fails" "$(outcome valid_secret "$(printf 'a%.0s' {1..40})\"")"
-
-# ---------------------------------------------------------------------------------------------
-# Network cards
-# ---------------------------------------------------------------------------------------------
-
-LINKS='1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT
-2: ens3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT
-3: ens4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT
-4: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN mode DEFAULT
-5: veth12ab@if4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue master docker0 state UP'
-ADDRESSES='1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
-2: ens3    inet 198.51.100.20/32 metric 100 scope global dynamic ens3\       valid_lft 85000sec preferred_lft 85000sec
-4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\       valid_lft forever preferred_lft forever'
-check "free cards: the vRack one" "ens4" "$(unaddressed_interfaces "${LINKS}" "${ADDRESSES}")"
-check "card with an address" "ens3" "$(interface_with_address 198.51.100.20 <<<"${ADDRESSES}")"
-check "no card with an address" "" "$(interface_with_address 10.0.0.1 <<<"${ADDRESSES}")"
-check "no partial address match" "" "$(interface_with_address 198.51.100.2 <<<"${ADDRESSES}")"
-check "netplan file" "# Written by hostctl (Portainer): this VM's private (vRack) address.
-network:
-  version: 2
-  ethernets:
-    ens4:
-      dhcp4: false
-      addresses: [10.0.0.2/24]" "$(netplan_private ens4 10.0.0.2/24)"
 
 # ---------------------------------------------------------------------------------------------
 # Firewall rules
@@ -122,11 +95,11 @@ To                         Action      From
 9452/tcp                   LIMIT       Anywhere                   # SSH
 9443/tcp                   ALLOW       203.0.113.7                # Portainer UI
 9443/tcp                   ALLOW       198.51.100.0/24            # Portainer UI
-9001/tcp                   ALLOW       10.0.0.1                   # Portainer agent
+9001/tcp                   ALLOW       203.0.113.10                   # Portainer agent
 9452/tcp (v6)              LIMIT       Anywhere (v6)              # SSH
 9443/tcp (v6)              ALLOW       2001:db8:1234:5678:9abc:def0:1234:5678 # Portainer UI'
 check "UI sources" $'203.0.113.7\n198.51.100.0/24\n2001:db8:1234:5678:9abc:def0:1234:5678' "$(port_sources 9443 <<<"${UFW_STATUS}")"
-check "agent sources" "10.0.0.1" "$(port_sources 9001 <<<"${UFW_STATUS}")"
+check "agent sources" "203.0.113.10" "$(port_sources 9001 <<<"${UFW_STATUS}")"
 check "open port shows Anywhere once" "Anywhere" "$(port_sources 9452 <<<"${UFW_STATUS}")"
 check "no rules for a port" "" "$(port_sources 8000 <<<"${UFW_STATUS}")"
 check "a port without /tcp counts" "Anywhere" "$(port_sources 9443 <<<$'Status: active\n\nTo                         Action      From\n--                         ------      ----\n9443                       ALLOW       Anywhere')"
@@ -138,7 +111,7 @@ UFW_NUMBERED='Status: active
 [ 1] 9452/tcp                   LIMIT IN    Anywhere                   # SSH
 [ 2] 9443/tcp                   ALLOW IN    203.0.113.7                # Portainer UI
 [ 3] 9443/tcp                   ALLOW IN    Anywhere
-[ 4] 9001/tcp                   ALLOW IN    10.0.0.1                   # Portainer agent
+[ 4] 9001/tcp                   ALLOW IN    203.0.113.10                   # Portainer agent
 [10] 9443/tcp (v6)              ALLOW IN    Anywhere (v6)'
 check "numbered rules for the UI" $'2\t203.0.113.7\n3\tAnywhere\n10\tAnywhere' "$(numbered_port_rules 9443 <<<"${UFW_NUMBERED}")"
 
@@ -166,14 +139,14 @@ ufw() { echo "${UFW_STATUS}"; }
 DOCTOR_ROWS=()
 check_port_sources 9443 "UI" "198.51.100.0/24 203.0.113.7 2001:db8:1234:5678:9abc:def0:1234:5678"
 check_port_sources 9443 "UI" "203.0.113.7"
-check_port_sources 9001 "Agent" "10.0.0.1"
+check_port_sources 9001 "Agent" "203.0.113.10"
 check_port_sources 9452 "SSH" "203.0.113.7"
-check_port_sources 8000 "Tunnel" "10.0.0.1"
+check_port_sources 8000 "Tunnel" "203.0.113.10"
 check "doctor rows for ports" "UI	PASS	port 9443 only from 198.51.100.0/24 2001:db8:1234:5678:9abc:def0:1234:5678 203.0.113.7
 UI	WARN	port 9443 lets in 198.51.100.0/24 2001:db8:1234:5678:9abc:def0:1234:5678 203.0.113.7; expected 203.0.113.7
-Agent	PASS	port 9001 only from 10.0.0.1
+Agent	PASS	port 9001 only from 203.0.113.10
 SSH	FAIL	port 9452 is open to anyone (should be: 203.0.113.7)
-Tunnel	FAIL	no firewall rule lets 10.0.0.1 reach port 8000" "$(printf '%s\n' "${DOCTOR_ROWS[@]}")"
+Tunnel	FAIL	no firewall rule lets 203.0.113.10 reach port 8000" "$(printf '%s\n' "${DOCTOR_ROWS[@]}")"
 unset -f ufw
 
 check "host firewall check accepts the components' ports" "" \
@@ -210,13 +183,11 @@ check "server: HTTPS only, tunnel on loopback" $'--http-disabled\n--bind-https=:
 check "spec ends with the secrets digest, not the secrets" "ok" "$(outcome grep -qE '^secrets:[0-9a-f]{12}$' <<<"$(tail -n 1 <<<"${SERVER_SPEC}")")"
 check "server: no secret on the command line" "fails" "$(outcome grep -q AGENT_SECRET= <<<"${SERVER_SPEC}")"
 NODE_SPEC="$(container_spec node)"
-check "agent: listens on the private address only" "ok" "$(outcome grep -qxF -- "--env=AGENT_HOST=10.0.0.2" <<<"${NODE_SPEC}")"
+check "agent: no published ports; the firewall decides who reaches it" "fails" "$(outcome grep -qE -- '^(-p|--publish)' <<<"${NODE_SPEC}")"
+check "agent: no secret on the command line" "fails" "$(outcome grep -q AGENT_SECRET= <<<"${NODE_SPEC}")"
 check "agent: no host filesystem" "fails" "$(outcome grep -q ':/host' <<<"${NODE_SPEC}")"
 check "agent: image" "portainer/agent:lts" "$(sed -n '/^--$/{n;p;}' <<<"${NODE_SPEC}")"
 check "digest is stable" "$(container_spec node | config_digest)" "$(printf '%s\n' "${NODE_SPEC}" | config_digest)"
-config_set PRIVATE_IP 10.0.0.3
-check "digest changes with the settings" "fails" "$(outcome test "$(container_spec node | config_digest)" = "$(printf '%s\n' "${NODE_SPEC}" | config_digest)")"
-config_set PRIVATE_IP 10.0.0.2
 config_set AGENT_SECRET changed "${PORTAINER_ENV}"
 check "digest changes with the secret" "fails" "$(outcome test "$(container_spec node | config_digest)" = "$(printf '%s\n' "${NODE_SPEC}" | config_digest)")"
 config_set AGENT_SECRET abc=def "${PORTAINER_ENV}"
@@ -261,7 +232,7 @@ check "backup list: climbing out" "fails" "$(outcome backup_entries_ok <<<'var/l
 check "backup list: empty" "fails" "$(outcome backup_entries_ok </dev/null)"
 
 # A real backup and restore round trip, with Docker replaced: data, the secret and the UI addresses come
-# back; this VM's private address stays.
+# back; this VM's other settings stay.
 # shellcheck disable=SC2317,SC2329 # called by the library
 docker() { return 1; }
 PORTAINER_DATA="${SAMPLES}/data"
@@ -276,13 +247,13 @@ check "backup file list passes the restore check" "ok" "$(tar -tzf "${BACKUP}" |
 echo "db v2" >"${PORTAINER_DATA}/portainer.db"
 config_set AGENT_SECRET new-secret "${PORTAINER_ENV}"
 config_set ALLOWED_IPS 198.51.100.9
-config_set PRIVATE_IP 10.0.0.9
+config_set OTHER kept
 restore_server "${BACKUP}" >/dev/null
 check "restore: data back" "db v1" "$(cat "${PORTAINER_DATA}/portainer.db")"
 check "restore: old data moved aside" "db v2" "$(cat "${PORTAINER_DATA}".before-restore-*/portainer.db)"
 check "restore: secret back" "old-secret" "$(config_get AGENT_SECRET "${PORTAINER_ENV}")"
 check "restore: UI addresses back" "203.0.113.7" "$(config_get ALLOWED_IPS)"
-check "restore: private address kept" "10.0.0.9" "$(config_get PRIVATE_IP)"
+check "restore: other settings kept" "kept" "$(config_get OTHER)"
 for _ in 1 2 3 4 5 6 7 8 9 10; do touch -d "-1 day" "${BACKUP}"; cp -p "${BACKUP}" "${PORTAINER_BACKUP_DIR}/portainer-old-${RANDOM}${RANDOM}.tar.gz"; done
 backup_server "" >/dev/null 2>&1
 check "backups: only the newest kept" "${PORTAINER_BACKUPS_KEPT}" "$(find "${PORTAINER_BACKUP_DIR}" -name 'portainer-*.tar.gz' | wc -l)"
@@ -294,9 +265,9 @@ PORTAINER_DATA="/var/lib/portainer"
 # Portainer's API
 # ---------------------------------------------------------------------------------------------
 
-check "environments" $'1\tvps-app-1\t10.0.0.2:9001\tup\n3\tvps-app-2\t10.0.0.3:9001\tdown' "$(parse_endpoints <<<'[
-  {"Id": 1, "Name": "vps-app-1", "URL": "tcp://10.0.0.2:9001", "Status": 1, "Type": 2},
-  {"Id": 3, "Name": "vps-app-2", "URL": "tcp://10.0.0.3:9001", "Status": 2, "Type": 2}
+check "environments" $'1\tvps-app-1\t198.51.100.21:9001\tup\n3\tvps-app-2\t198.51.100.22:9001\tdown' "$(parse_endpoints <<<'[
+  {"Id": 1, "Name": "vps-app-1", "URL": "tcp://198.51.100.21:9001", "Status": 1, "Type": 2},
+  {"Id": 3, "Name": "vps-app-2", "URL": "tcp://198.51.100.22:9001", "Status": 2, "Type": 2}
 ]')"
 check "API error message" "Invalid request payload: Invalid username" \
   "$(api_error_message <<<'{"message":"Invalid request payload","details":"Invalid username"}')"
@@ -314,7 +285,7 @@ check "login body keeps quotes and backslashes in the password" '{"Username":"ad
 
 # The one-line installer must stage libraries for existing components as well as new ones. Otherwise
 # adding the Portainer server to a runner VM fails when setup-host.sh loads runner-lib.sh.
-# shellcheck disable=SC2329 # called indirectly by components_for_setup
+# shellcheck disable=SC2317,SC2329 # called indirectly by components_for_setup
 legacy_runner_present() { return 1; } # make tests independent of this machine's directories
 mkdir -p "${CONFIG_DIR}"
 : >"${COMPONENTS_FILE}"
@@ -327,7 +298,7 @@ check "install: all folders for runner and Portainer" $'host\nportainer\ngithub-
 printf 'github-runner\nportainer-server\n' >"${COMPONENTS_FILE}"
 check "install: retry after interrupted setup deduplicates server" $'portainer-server\ngithub-runner' \
   "$(components_for_setup portainer-server)"
-# shellcheck disable=SC2329 # called indirectly by components_for_setup
+# shellcheck disable=SC2317,SC2329 # called indirectly by components_for_setup
 legacy_runner_present() { return 0; }
 : >"${COMPONENTS_FILE}"
 check "install: 1.x runner migration also stages its library" $'portainer-server\ngithub-runner' \
@@ -351,6 +322,11 @@ check "role: node" "node" "$(this_role)"
 printf 'portainer-node\nportainer-server\n' >"${COMPONENTS_FILE}"
 check "server and node on one VM are refused" "fails" "$(outcome refuse_both_roles portainer-server)"
 check "the refused one is taken off the list" "portainer-node" "$(cat "${COMPONENTS_FILE}")"
+printf 'github-runner\nportainer-server\n' >"${COMPONENTS_FILE}"
+check "the server isn't installed next to runners" "fails" "$(outcome refuse_runner_vm)"
+check "the refused server is taken off the list" "github-runner" "$(cat "${COMPONENTS_FILE}")"
+printf 'portainer-server\n' >"${COMPONENTS_FILE}"
+check "the server on its own VM" "ok" "$(outcome refuse_runner_vm)"
 printf 'github-runner\nportainer-server\n' >"${COMPONENTS_FILE}"
 unregister_components portainer-server >/dev/null
 check "unregister keeps the others" "github-runner" "$(cat "${COMPONENTS_FILE}")"

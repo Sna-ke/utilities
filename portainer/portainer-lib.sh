@@ -1,7 +1,6 @@
 # shellcheck shell=bash
-# The Portainer components' shared code: settings, the private network, the firewall rules for Portainer's
-# ports, the server and agent containers, backups, Portainer's API, and the hostctl hooks for both
-# components. Sourced after host/host-lib.sh by setup-host.sh, hostctl.sh and portainerctl.sh.
+# The Portainer components' shared code: settings, the firewall rules for Portainer's ports, the server
+# and agent containers, backups, Portainer's API, and the hostctl hooks for both components. Sourced after host/host-lib.sh by setup-host.sh, hostctl.sh and portainerctl.sh.
 #
 # Two components, one library:
 #   portainer-server (hook prefix pserver)  the control plane: Portainer's web UI and API
@@ -9,15 +8,16 @@
 #
 # Network. Both containers use the host's network, so ufw decides who reaches them (ports Docker
 # publishes bypass ufw). The UI (9443, HTTPS only) lets in the addresses you allow (your home IP); plain
-# HTTP and the Edge tunnel are off the network. Each agent (9001) listens only on its private (vRack)
-# address and lets in only the server's private address. The server doesn't mount the Docker socket:
-# it manages the nodes, not the machine it runs on.
+# HTTP and the Edge tunnel are off the network. Each agent (9001) lets in only the server's address
+# (its public IP; a private one works the same way). Traffic between them is TLS, and the agent accepts
+# only requests signed with the agent secret. The server doesn't mount the Docker socket: it manages the
+# nodes, not the machine it runs on.
 #
 # Secrets: none in the repository. The agent secret (the same on the server and every node) and the
 # one-time setup token live in a root-only env file, passed to the containers with --env-file so they
 # never appear on a command line. The admin password is asked for each time and never stored.
 
-# Settings (root only): PRIVATE_IP, PRIVATE_PREFIX, ALLOWED_IPS (server), SERVER_IP (node).
+# Settings (root only): ALLOWED_IPS (server), SERVER_IP (node).
 PORTAINER_CONFIG="${CONFIG_DIR}/portainer.conf"
 # Secrets passed to the container (root only): AGENT_SECRET, and on the server PORTAINER_SETUP_TOKEN.
 PORTAINER_ENV="${CONFIG_DIR}/portainer.env"
@@ -39,8 +39,6 @@ PORTAINER_API="https://127.0.0.1:${PORTAINER_UI_PORT}/api"
 PORTAINER_ADMIN="${PORTAINER_ADMIN:-admin}"
 # Portainer's own minimum (its default password rule) and ours.
 PORTAINER_PASSWORD_MIN=12
-# Where setup puts the private address when the interface has none (netplan).
-PORTAINER_NETPLAN="/etc/netplan/60-hostctl-private.yaml"
 # Which one this VM is ("server" or "node"), readable by everyone so status works without sudo.
 PORTAINER_ROLE_FILE="${STATE_DIR}/portainer-role"
 PORTAINER_JWT=""
@@ -91,12 +89,6 @@ valid_source() {
     [[ ${address} =~ ^[0-9A-Fa-f:]+$ && ${address} == *:*:* ]] || return 1
     [[ -z ${prefix} || (${prefix} =~ ^[0-9]{1,3}$ && $((10#${prefix})) -le 128) ]]
   fi
-}
-
-# True for a private address with its prefix, e.g. 10.0.0.1/24 (prefix 8 to 30).
-valid_private_cidr() {
-  [[ $1 == */* ]] && valid_ipv4 "${1%/*}" && [[ ${1##*/} =~ ^[0-9]{1,2}$ ]] &&
-    ((10#${1##*/} >= 8 && 10#${1##*/} <= 30))
 }
 
 # True for a name Portainer shows a node as: letters, digits, dot, dash, underscore; up to 63.
@@ -176,80 +168,6 @@ session_address() {
 # This machine's public address: the source address of its default route.
 public_address() {
   ip -o -4 route get 1.1.1.1 2>/dev/null | sed -nE 's/.* src ([0-9.]+).*/\1/p' | head -n 1
-}
-
-# ---------------------------------------------------------------------------------------------
-# The private network (OVH vRack)
-# ---------------------------------------------------------------------------------------------
-
-# From "ip -o -4 addr show" on stdin, prints the interface holding <address>, or nothing.
-interface_with_address() {
-  awk -v address="$1" '{ split($4, part, "/"); if (part[1] == address) { print $2; exit } }'
-}
-
-# From "ip -o link show" (first argument) and "ip -o -4 addr show" (second), prints the network cards
-# with no IPv4 address: where a new vRack card is. Docker's, loopback and tunnels are left out.
-unaddressed_interfaces() {
-  ADDRESSES="$2" awk '
-    BEGIN { n = split(ENVIRON["ADDRESSES"], line, "\n"); for (i = 1; i <= n; i++) { split(line[i], f, " "); if (f[2] != "") has[f[2]] = 1 } }
-    {
-      name = $2; sub(/:$/, "", name); sub(/@.*/, "", name)
-      if (name ~ /^(lo|docker|br-|veth|virbr|tun|tap|wg)/) next
-      if (!(name in has)) print name
-    }' <<<"$1"
-}
-
-# Prints the netplan file that gives <interface> the address <cidr>.
-netplan_private() {
-  printf '# Written by hostctl (Portainer): this VM'"'"'s private (vRack) address.\n'
-  printf 'network:\n  version: 2\n  ethernets:\n    %s:\n      dhcp4: false\n      addresses: [%s]\n' "$1" "$2"
-}
-
-# Makes sure this VM has its private address: asks for it (Enter keeps the current one), and when no
-# card has it yet, gives it to the card without an address (asking which, if there are several).
-ensure_private_ip() {
-  local cidr address interface current
-  local -a candidates
-  current="$(config_get PRIVATE_IP)"
-  [[ -z ${current} ]] || current="${current}/$(config_get PRIVATE_PREFIX)"
-  log "Private network (vRack)"
-  cidr="${PORTAINER_PRIVATE_IP:-}"
-  if [[ -z ${cidr} ]]; then
-    has_terminal || [[ -n ${current} ]] ||
-      die "no terminal to ask this VM's private address on: set PORTAINER_PRIVATE_IP, e.g. 10.0.0.1/24"
-    cidr="$(ask_value "This VM's private (vRack) address with its prefix, e.g. 10.0.0.1/24" "${current}" valid_private_cidr)"
-  fi
-  valid_private_cidr "${cidr}" || die "'${cidr}' isn't a private address with a prefix, e.g. 10.0.0.1/24"
-  address="${cidr%/*}"
-  config_set PRIVATE_IP "${address}"
-  config_set PRIVATE_PREFIX "${cidr##*/}"
-
-  interface="$(ip -o -4 addr show | interface_with_address "${address}")"
-  if [[ -n ${interface} ]]; then
-    note "${address} is on ${interface}"
-    return
-  fi
-  mapfile -t candidates < <(unaddressed_interfaces "$(ip -o link show)" "$(ip -o -4 addr show)")
-  if ((${#candidates[@]} == 0)); then
-    STILL_TO_DO+=("No network card has ${address}, and none is free to take it. Attach this VM to the vRack in \
-OVH's control panel, then run 'sudo hostctl doctor --fix'.")
-    note "no free network card for ${address}: is this VM in the vRack?"
-    return
-  fi
-  interface="${candidates[0]}"
-  if ((${#candidates[@]} > 1)); then
-    has_terminal || die "several cards could take ${address} (${candidates[*]}): run setup in a terminal"
-    interface="$(ask_value "Which card is the vRack one (${candidates[*]})" "" valid_candidate)"
-  fi
-  netplan_private "${interface}" "${cidr}" >"${PORTAINER_NETPLAN}"
-  chmod 0600 "${PORTAINER_NETPLAN}"
-  netplan apply
-  note "${cidr} on ${interface} (${PORTAINER_NETPLAN})"
-}
-
-# For ensure_private_ip's question: true when the answer is one of the free cards.
-valid_candidate() {
-  [[ " ${candidates[*]} " == *" $1 "* ]]
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -351,12 +269,12 @@ server_command() {
   printf '%s\n' --http-disabled "--bind-https=:${PORTAINER_UI_PORT}" --tunnel-addr=127.0.0.1
 }
 
-# Prints the agent's "docker run" options, one per line, for private address <address>: it listens there
-# only; it needs the Docker socket and the volumes folder to manage the node. (Host management, which
-# mounts all of /, stays off.)
+# Prints the agent's "docker run" options, one per line: the firewall decides who reaches it; it needs
+# the Docker socket and the volumes folder to manage the node. (Host management, which mounts all of /,
+# stays off.)
 agent_options() {
   printf '%s\n' --restart=always --network=host --security-opt=no-new-privileges \
-    "--env-file=${PORTAINER_ENV}" "--env=AGENT_HOST=$1" "--env=AGENT_PORT=${PORTAINER_AGENT_PORT}" \
+    "--env-file=${PORTAINER_ENV}" "--env=AGENT_PORT=${PORTAINER_AGENT_PORT}" \
     --volume=/var/run/docker.sock:/var/run/docker.sock \
     --volume=/var/lib/docker/volumes:/var/lib/docker/volumes
 }
@@ -377,7 +295,7 @@ container_spec() {
     echo "${PORTAINER_SERVER_IMAGE}"
     server_command
   else
-    agent_options "$(config_get PRIVATE_IP)"
+    agent_options
     echo "--"
     echo "${PORTAINER_AGENT_IMAGE}"
   fi
@@ -487,8 +405,7 @@ backup_entries_ok() {
 }
 
 # Puts a backup's data in place of the server's (the current data is moved aside, not deleted) and takes
-# its agent secret and allowed addresses. This VM keeps its own private address. The caller starts the
-# server and applies the firewall.
+# its agent secret and allowed addresses. The caller starts the server and applies the firewall.
 restore_server() {
   local file="$1" folder secret allowed aside
   [[ -f ${file} ]] || die "no file ${file}"
@@ -627,19 +544,12 @@ refuse_both_roles() {
   fi
 }
 
-# Doctor row: this VM has its private address.
-check_private_network() {
-  local address interface
-  address="$(config_get PRIVATE_IP)"
-  if [[ -z ${address} ]]; then
-    record FAIL "Private network" "no private address set" fix
-    return
-  fi
-  interface="$(ip -o -4 addr show | interface_with_address "${address}")"
-  if [[ -n ${interface} ]]; then
-    record PASS "Private network" "${address} on ${interface}"
-  else
-    record FAIL "Private network" "no card has ${address}: is this VM in the vRack?" fix
+# Stops if this VM runs GitHub runners: CI jobs there are root through Docker, so a bad package in a build
+# could read the agent secret and take over every node. The server needs a VM of its own.
+refuse_runner_vm() {
+  if installed_components | grep -qx github-runner; then
+    unregister_components portainer-server
+    die "this VM runs GitHub runners; install the Portainer server on a VM of its own (see portainer/README.md, Security)"
   fi
 }
 
@@ -711,8 +621,8 @@ ui_fingerprint() {
 # starts from that backup (moving the server to a new VM).
 pserver_setup() {
   refuse_both_roles portainer-server
+  refuse_runner_vm
   record_role server
-  ensure_private_ip
   log "Portainer server"
   install -d -m 0700 "${PORTAINER_DATA}"
   if [[ -n ${PORTAINER_RESTORE:-} ]]; then
@@ -739,8 +649,8 @@ pserver_notes() {
   fingerprint="$(ui_fingerprint)"
   note "Portainer: https://$(public_address):${PORTAINER_UI_PORT} (from $(config_get ALLOWED_IPS))"
   [[ -z ${fingerprint} ]] || note "Its certificate is self-signed; check the browser shows SHA-256 ${fingerprint}"
-  note "Add a node: install portainer-node on it (it asks for this VM's private address, $(config_get PRIVATE_IP),"
-  note "and the agent secret: sudo portainerctl secret), then here: sudo portainerctl add-node <name> <node's private IP>"
+  note "Add a node: install portainer-node on it (it asks for this server's address, $(public_address),"
+  note "and the agent secret: sudo portainerctl secret), then here: sudo portainerctl add-node <name> <node's IP>"
   note "Back up before changes: sudo portainerctl backup. Home IP changed? sudo portainerctl allow-ip <ip>"
 }
 
@@ -751,7 +661,6 @@ pserver_checks() {
     return
   fi
   local exposed backup
-  check_private_network
   check_container server
   check_port_sources "${PORTAINER_UI_PORT}" "Portainer UI access" "$(config_get ALLOWED_IPS)"
   exposed="$(ss -Htlnp 2>/dev/null | exposed_closed_ports | paste -sd' ' -)"
@@ -790,13 +699,13 @@ pserver_firewall_allowed() { echo "${PORTAINER_UI_PORT}/tcp"; }
 # portainer-node hooks
 # ---------------------------------------------------------------------------------------------
 
-# Asks for the server's private address (Enter keeps the current one) and lets only it reach the agent.
+# Asks for the server's address (Enter keeps the current one) and lets only it reach the agent.
 configure_agent_access() {
   local server
   server="${PORTAINER_SERVER_IP:-}"
   if [[ -z ${server} ]]; then
-    server="$(ask_value "The Portainer server's private (vRack) address" "$(config_get SERVER_IP)" valid_ipv4)" ||
-      die "no terminal to ask the server's address on: set PORTAINER_SERVER_IP, e.g. 10.0.0.1"
+    server="$(ask_value "The Portainer server's IP address (on the server: portainerctl status)" "$(config_get SERVER_IP)" valid_ipv4)" ||
+      die "no terminal to ask the server's address on: set PORTAINER_SERVER_IP, e.g. 203.0.113.10"
   fi
   valid_ipv4 "${server}" || die "'${server}' isn't an IPv4 address"
   config_set SERVER_IP "${server}"
@@ -827,29 +736,28 @@ configure_agent_secret() {
   note "agent secret saved (root only)"
 }
 
-# hostctl hook: sets up a node: its private address, who may reach the agent, the secret, the agent.
+# hostctl hook: sets up a node: who may reach the agent, the secret, the agent.
 pnode_setup() {
   refuse_both_roles portainer-node
   record_role node
-  ensure_private_ip
   log "Portainer agent"
   configure_agent_access
   configure_agent_secret keep
   ensure_container node
   local answer="unreachable"
   for _ in $(seq 15); do
-    answer="$(agent_answer "$(config_get PRIVATE_IP)")"
+    answer="$(agent_answer 127.0.0.1)"
     [[ ${answer} == "up" ]] && break
     sleep 2
   done
-  note "agent on $(config_get PRIVATE_IP):${PORTAINER_AGENT_PORT}: ${answer}"
+  note "agent on port ${PORTAINER_AGENT_PORT}: ${answer}"
 }
 
 pnode_install_commands() { link_portainerctl; }
 
 # hostctl hook: what to do next.
 pnode_notes() {
-  note "On the server: sudo portainerctl add-node $(hostname -s) $(config_get PRIVATE_IP)"
+  note "On the server: sudo portainerctl add-node $(hostname -s) $(public_address)"
   note "Apps publish their ports on 127.0.0.1 unless they say 0.0.0.0 (a reverse proxy's 80 and 443):"
   note "Docker opens published ports itself, past ufw, so publish only what the internet should reach."
 }
@@ -861,17 +769,16 @@ pnode_checks() {
     return
   fi
   local answer
-  check_private_network
   check_container node
   check_port_sources "${PORTAINER_AGENT_PORT}" "Portainer agent access" "$(config_get SERVER_IP)"
   if [[ -z "$(config_get AGENT_SECRET "${PORTAINER_ENV}")" ]]; then
     record FAIL "Portainer agent secret" "none set: sudo portainerctl set-secret"
   fi
-  answer="$(agent_answer "$(config_get PRIVATE_IP)")"
+  answer="$(agent_answer 127.0.0.1)"
   if [[ ${answer} == "up" ]]; then
-    record PASS "Portainer agent answers" "on $(config_get PRIVATE_IP):${PORTAINER_AGENT_PORT}"
+    record PASS "Portainer agent answers" "on port ${PORTAINER_AGENT_PORT}"
   else
-    record FAIL "Portainer agent answers" "${answer} on $(config_get PRIVATE_IP):${PORTAINER_AGENT_PORT}" fix
+    record FAIL "Portainer agent answers" "${answer} on port ${PORTAINER_AGENT_PORT}" fix
   fi
 }
 

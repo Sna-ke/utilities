@@ -4,7 +4,7 @@ Two components that set up [Portainer](https://www.portainer.io/) Community Edit
 
 | Component | Install it on | What it runs |
 | --- | --- | --- |
-| `portainer-server` | The VM that hosts the control plane (for now, the GitHub runner VM) | Portainer's web UI and API |
+| `portainer-server` | Its own small VM (e.g. an OVH VPS-1), not the GitHub runner VM | Portainer's web UI and API |
 | `portainer-node` | Each VM that runs your apps (MealPlan, GroundCore) | Portainer's agent, which lets the server manage that VM's Docker |
 
 The hardening, Docker, alerts, audit, weekly update and `hostctl` come from the shared [host tools](../host/README.md);
@@ -12,46 +12,45 @@ this folder adds Portainer and `portainerctl`. A VM is either the server or a no
 
 | File | What it is |
 | --- | --- |
-| `portainer-lib.sh` | Both components: the private network, firewall rules, containers, backups, Portainer's API, doctor checks, hooks |
+| `portainer-lib.sh` | Both components: firewall rules, containers, backups, Portainer's API, doctor checks, hooks |
 | `portainerctl.sh` | The command, installed as `/usr/local/bin/portainerctl` on the server and on every node |
 | `tests/portainer-test.sh` | Tests the parsing and decisions against sample input |
 
 ## How it fits together
 
 ```
- your home IP ──HTTPS 9443──▶ server VM (public address)
+ your home IP ──HTTPS 9443──▶ server VM, e.g. 203.0.113.10
                                  │  Portainer server: UI and API
-                                 │  private network (OVH vRack), e.g. 10.0.0.1
+                                 │  TLS + agent secret, over the internet
                                  ▼
-               ┌── agent 9001 on 10.0.0.2 ── node VM 1 (your apps)
-               └── agent 9001 on 10.0.0.3 ── node VM 2 (your apps)
+               ┌── agent 9001 ── node VM 1, e.g. 198.51.100.21 (your apps)
+               └── agent 9001 ── node VM 2, e.g. 198.51.100.22 (your apps)
 ```
 
 | Who | Can reach | Because |
 | --- | --- | --- |
 | The addresses you allow (your home IP) | The web UI, HTTPS on port 9443 | ufw lets in only them; plain HTTP is off |
-| Anyone else | Nothing of Portainer's | The UI port is closed to them; the Edge tunnel (8000) listens on loopback only |
-| The server's private address | Each node's agent, port 9001 | The agent listens on the node's private address only, and ufw lets in only the server |
-| Anything else on the private network | No agent | Same: ufw on each node |
+| The server's address | Each node's agent, port 9001 | ufw on each node lets in only the server |
+| Anyone else, including other nodes | Nothing of Portainer's | The UI and agent ports are closed to them; the Edge tunnel (8000) listens on loopback only |
 
 Both containers use the host's network instead of published ports, because Docker's published ports bypass ufw.
+The server reaches the nodes at their public addresses: OVH's private network (vRack) isn't offered on its VPS
+range. If your VMs do share a private network, give its addresses instead; nothing else changes.
+
+Why not a VPN between them? Each agent already answers only the server's IP, the traffic is TLS, and every
+request must be signed with the agent secret. A VPN would mostly add another thing to set up, enroll and keep
+running. The one gap it would close: Portainer doesn't check the agent's certificate, so someone able to
+intercept traffic between OVH's data centres could pose as a node. If you outgrow this (many nodes, nodes behind
+NAT, or a UI hidden from the internet), add a ready-made VPN such as Headscale (self-hosted Tailscale) and use its
+addresses here.
 
 ## Before you install
 
-1. In the OVH control panel, put the server VM and every node in the same vRack (private network).
-2. Choose a private address for each, in one range. For example:
-
-   | VM | Private address |
-   | --- | --- |
-   | Server | `10.0.0.1/24` |
-   | Node 1 | `10.0.0.2/24` |
-   | Node 2 | `10.0.0.3/24` |
-
-3. Know your home IP (setup suggests the address you're logged in from).
-
-Setup gives each VM its private address if no network card has it yet: it writes
-`/etc/netplan/60-hostctl-private.yaml` for the card with no address (asking which, if there are several) and runs
-`netplan apply`. If the card already has the address (OVH's DHCP, or you set it), nothing changes.
+| You need | Notes |
+| --- | --- |
+| A VM for the server | A VPS-1 is enough. Keep it separate from the GitHub runner VM: CI jobs there run as root (see Security) |
+| The server's public IP | Shown by `portainerctl status` on the server once it's installed |
+| Your home IP | Setup suggests the address you're logged in from |
 
 ## Install the server (control plane)
 
@@ -61,12 +60,9 @@ On the server VM, as your admin user:
 curl -fsSL https://raw.githubusercontent.com/Sna-ke/utilities/main/host/install.sh | sudo bash -s -- portainer-server
 ```
 
-On the GitHub runner VM this adds Portainer next to the runners; the host steps run again and change nothing.
-
 | Question | Answer |
 | --- | --- |
 | The host's (SSH port, Pushover) | See the [host tools](../host/README.md#install) |
-| This VM's private (vRack) address | e.g. `10.0.0.1/24` |
 | Addresses that may open the web UI | Your home IP, e.g. `203.0.113.7` (Enter takes the address you're logged in from). Several: separate with spaces |
 | New Portainer password for admin | At least 12 characters, twice. Never stored by these scripts |
 
@@ -86,11 +82,11 @@ fingerprint it shows matches, then accept it.
    | Question | Answer |
    | --- | --- |
    | The host's (SSH port, Pushover) | See the [host tools](../host/README.md#install) |
-   | This VM's private (vRack) address | e.g. `10.0.0.2/24` |
-   | The Portainer server's private address | e.g. `10.0.0.1` |
+   | The Portainer server's IP address | e.g. `203.0.113.10` |
    | Agent secret | Paste it from step 1 (hidden) |
 
-3. On the server, add it (asks for the admin password): `sudo portainerctl add-node vps-app-1 10.0.0.2`.
+3. On the server, add it with the node's IP (asks for the admin password; setup prints the exact line):
+   `sudo portainerctl add-node vps-app-1 198.51.100.21`.
 
 `portainerctl nodes` on the server lists them and whether each is up. Repeat for each new node.
 
@@ -98,7 +94,7 @@ fingerprint it shows matches, then accept it.
 
 | Command | Runs on | What it does | sudo |
 | --- | --- | --- | --- |
-| `add-node <name> <private IP>` | Server | Checks the node's agent answers, then adds it to Portainer | Yes |
+| `add-node <name> <IP>` | Server | Checks the node's agent answers, then adds it to Portainer | Yes |
 | `remove-node <name>` | Server | Removes a node from Portainer; its containers keep running | Yes |
 | `nodes` | Server | Each node's address and whether Portainer can reach it | Yes |
 | `allow-ip [address...]` | Server | Sets who may open the UI, replacing the list (your home IP changed). No address: asks | Yes |
@@ -106,11 +102,11 @@ fingerprint it shows matches, then accept it.
 | `backup [file]` | Server | Backs up Portainer's data and settings (see Backups) | Yes |
 | `restore <file>` | Server | Replaces Portainer's data with a backup's; the current data is moved aside | Yes |
 | `init-admin` | Server | Creates the admin user, if setup couldn't (no terminal) | Yes |
-| `set-server [private IP]` | Node | The server moved to a new address: lets only the new one reach the agent | Yes |
+| `set-server [IP]` | Node | The server moved to a new address: lets only the new one reach the agent | Yes |
 | `set-secret` | Node | Replaces the agent secret and restarts the agent | Yes |
 | `status` | Either | Container, version, addresses, who is let in | No (details: yes) |
 | `upgrade` | Either | Newest image of the tag now; the weekly update does this too | Yes |
-| `remove` | Either | Removes the container and its firewall rules; keeps data, settings and backups. Offers to release the private address | Yes |
+| `remove` | Either | Removes the container and its firewall rules; keeps data, settings and backups | Yes |
 
 `doctor`, `audit`, `update`, `prune`, `version` and `self-update` run `hostctl`'s, for the whole host. The commands
 that change the firewall check the audit first and accept their own change afterwards, so the daily audit doesn't
@@ -122,17 +118,15 @@ Admin commands ask for the admin password each time; nothing stores it.
 
 | Check | Server | Node | PASS when |
 | --- | --- | --- | --- |
-| Private network | Yes | Yes | A network card has this VM's private address |
 | Portainer server / node | Yes | Yes | The container runs the current settings |
 | Portainer UI access | Yes | | Port 9443 lets in exactly the allowed addresses (FAIL if it's open to anyone) |
 | Portainer HTTPS only | Yes | | Neither plain HTTP (9000) nor the Edge tunnel (8000) listens on the network |
 | Portainer admin | Yes | | The admin user exists |
 | Portainer backup | Yes | | A backup from the last 8 days |
-| Portainer agent access | | Yes | Port 9001 lets in only the server's private address |
-| Portainer agent answers | | Yes | The agent answers on the private address |
+| Portainer agent access | | Yes | Port 9001 lets in only the server's address |
+| Portainer agent answers | | Yes | The agent answers on port 9001 |
 
-`hostctl doctor --fix` runs setup again for what it fixes (a stopped or outdated container, firewall rules, the
-private address).
+`hostctl doctor --fix` runs setup again for what it fixes (a stopped or outdated container, firewall rules).
 
 ## Updates
 
@@ -160,9 +154,10 @@ Copy backups off the VM now and then (`scp`), so losing the VM doesn't lose them
 
 ## Moving the server to another VM
 
-For example, from the runner VM to its own VPS-1. Nodes keep running throughout; only the UI is away for a while.
+For example, to a bigger VM or another data centre. Nodes and your apps keep running throughout; only the UI is
+away for a while.
 
-1. Set up the new VM: Ubuntu 24.04 with your SSH key, in the same vRack.
+1. Set up the new VM: Ubuntu 24.04 with your SSH key.
 2. On the old server: `sudo portainerctl backup`, then copy the file it names to the new VM (e.g. to `/root/`).
 3. On the new VM, install the server from the backup (give its full path):
 
@@ -171,16 +166,9 @@ For example, from the runner VM to its own VPS-1. Nodes keep running throughout;
      sudo PORTAINER_RESTORE=/root/portainer-20261117-120000.tar.gz bash -s -- portainer-server
    ```
 
-   It keeps the backup's admin user, nodes, agent secret and allowed addresses, and asks for this VM's own private
-   address.
-4. Point the nodes at it. Either:
-
-   | Option | Steps |
-   | --- | --- |
-   | Same private address (simplest) | Before step 3, on the old server: `sudo portainerctl remove`, and say yes to releasing the private address. Then give the new VM that address in step 3. The nodes need nothing |
-   | New private address | On each node: `sudo portainerctl set-server <new address>` |
-
-5. On the old server, if you haven't yet: `sudo portainerctl remove`. The runners keep running.
+   It keeps the backup's admin user, nodes, agent secret and allowed addresses.
+4. On each node: `sudo portainerctl set-server <new server's IP>`. The node now lets in only the new server.
+5. On the old server: `sudo portainerctl remove`.
 6. Check: `sudo portainerctl nodes` on the new server shows every node up.
 
 ## Your apps on the nodes
@@ -196,7 +184,7 @@ then `sudo hostctl audit --accept`. Everything else talks over Docker networks i
 | --- | --- |
 | UI | HTTPS only; reachable only from the addresses you allow. Admin password at least 12 characters, never stored |
 | First start | Portainer accepts its admin user only within 5 minutes of starting, and here only with a one-time setup token from a root-only file, so nobody can claim it before you |
-| Agents | Listen on the private address only; ufw lets in only the server; requests must be signed with the agent secret |
+| Agents | ufw lets in only the server's address; traffic is TLS; requests must be signed with the agent secret |
 | Secrets | The agent secret and setup token are in `/etc/hostctl/portainer.env` (root only), passed with `--env-file` so they're never on a command line |
 | The server can't touch its own VM | It doesn't mount the Docker socket: it manages the nodes, not the VM it runs on |
 | Data | `/var/lib/portainer`, a folder rather than a Docker volume, so no clean-up can delete it |
@@ -205,12 +193,14 @@ then `sudo hostctl audit --accept`. Everything else talks over Docker networks i
 **Limits.**
 
 1. The agent gives the server full control of each node's Docker, which is root on that node: whoever controls the
-   server, or knows the agent secret and reaches a node's private address, controls the nodes. Keep the admin
-   password strong and the secret private.
-2. On the runner VM, CI jobs can run Docker as root, so they can read the agent secret and control the server.
-   Your repositories are private and only you push to them, so this is acceptable for now; moving the server to
-   its own VM (above) removes it.
-3. If the server VM is compromised, rebuild it (see the [host tools](../host/README.md#if-the-vm-is-compromised)),
+   server, or knows the agent secret and can send traffic from the server's address, controls the nodes. Keep
+   the admin password strong and the secret private.
+2. Portainer doesn't check the agent's certificate, so someone able to intercept traffic between the server and
+   a node (inside OVH's or the internet's backbone) could pose as that node. It can't reach the agent itself
+   without the secret.
+3. Don't install the server on the GitHub runner VM: CI jobs there run Docker as root, so a bad package in a
+   build could read the agent secret and take over every node.
+4. If the server VM is compromised, rebuild it (see the [host tools](../host/README.md#if-the-vm-is-compromised)),
    then restore an older backup you trust, or start fresh. Either way, set a new agent secret: edit
    `AGENT_SECRET` in `/etc/hostctl/portainer.env` (64 random hex characters: `openssl rand -hex 32`), run
    `sudo portainerctl upgrade` to restart Portainer with it, and run
@@ -222,10 +212,9 @@ Setup asks for these; set them as environment variables to answer in advance (e.
 
 | Variable | Component | Meaning |
 | --- | --- | --- |
-| `PORTAINER_PRIVATE_IP` | Both | This VM's private address with prefix, e.g. `10.0.0.2/24` |
 | `PORTAINER_HOME_IP` | Server | Addresses that may open the UI, space-separated |
 | `PORTAINER_RESTORE` | Server | Full path of a backup to start from (only when there's no data yet) |
-| `PORTAINER_SERVER_IP` | Node | The server's private address |
+| `PORTAINER_SERVER_IP` | Node | The server's IP address |
 | `PORTAINER_AGENT_SECRET` | Node | The agent secret (pasting it when asked keeps it out of your shell history) |
 | `PORTAINER_SERVER_IMAGE`, `PORTAINER_AGENT_IMAGE` | Server, node | Images; default the `lts` tag |
 
@@ -236,5 +225,5 @@ Answers are kept in `/etc/hostctl/portainer.conf` (root only); running setup aga
 | What | Where it runs |
 | --- | --- |
 | ShellCheck | CI (`.github/workflows/shellcheck.yml`) |
-| Settings files, addresses, ufw rules, network cards, listening ports, container settings, backups and restore, API answers, component plumbing | CI (`.github/workflows/portainer-tests.yml`), or `bash portainer/tests/portainer-test.sh` |
-| Docker, ufw, netplan, Portainer's API and the agent | Only on real VMs: install the server and a node, add the node, then `hostctl doctor` on both |
+| Settings files, addresses, ufw rules, listening ports, container settings, backups and restore, API answers, component plumbing | CI (`.github/workflows/portainer-tests.yml`), or `bash portainer/tests/portainer-test.sh` |
+| Docker, ufw, Portainer's API and the agent | Only on real VMs: install the server and a node, add the node, then `hostctl doctor` on both |
