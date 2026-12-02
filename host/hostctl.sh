@@ -21,14 +21,15 @@ load_components "$(dirname "${HOST_DIR}")"
 # ---------------------------------------------------------------------------------------------
 
 # Prints the audit findings for a baseline and snapshot file. A baseline from before 2.0.0 is compared
-# without the sections that moved (hostctl's files were ghrunner's).
+# without the sections that moved (hostctl's files were ghrunner's). Container image layers in
+# /var/lib/containerd, which baselines from before 2.2.1 hold, are left out: they aren't audited.
 audit_findings() {
   local baseline="$1" snapshot="$2"
   if [[ "$(head -n 1 "${baseline}")" == "${AUDIT_FORMAT_1}" ]]; then
     audit_diff "${baseline}" "${snapshot}" | awk -F'\t' '$1 != "ghrunner" && $1 != "tools"'
   else
     audit_diff "${baseline}" "${snapshot}"
-  fi
+  fi | awk -F'\t' '!($1 == "setuid" && index($3, "/var/lib/containerd/") == 1)'
 }
 
 # hostctl audit [--accept | --notify | --before-setup]: compares this machine with the baseline and lists
@@ -72,11 +73,12 @@ audit() {
     --before-setup)
       if [[ -n ${findings} ]]; then audit_table "${findings}"; fi
       blocking="$(awk -F'\t' '$1 != "logins"' <<<"${findings}")"
-      [[ -z ${blocking} ]]
+      # exit, not a failing test: the ERR trap would print a second, confusing error
+      if [[ -n ${blocking} ]]; then exit 1; fi
       ;;
     --notify)
       audit_record "${findings}" yes
-      [[ -z ${findings} ]]
+      if [[ -n ${findings} ]]; then exit 1; fi
       ;;
     *)
       audit_record "${findings}"

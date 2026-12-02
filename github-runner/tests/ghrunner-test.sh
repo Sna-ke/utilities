@@ -574,6 +574,16 @@ check "1.x baseline: the moved sections don't count" "" "$(audit_findings "${SAM
 printf 'sudo\t/etc/sudoers.d/extra\tdddd\n' >>"${SAMPLES}/snapshot-3"
 check "1.x baseline: a real change still does" "sudo	added	/etc/sudoers.d/extra" "$(audit_findings "${SAMPLES}/baseline-1" "${SAMPLES}/snapshot-3")"
 
+# A baseline from before 2.2.1 lists setuid files in container image layers (containerd's image store);
+# they changed with every image, and the audit leaves them out now, on either side.
+printf '%s\nsetuid\t/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/530/fs/usr/bin/su\t-\nsetuid\t/usr/bin/su\t-\n' \
+  "${AUDIT_FORMAT}" >"${SAMPLES}/baseline-4"
+printf 'setuid\t/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/6466/fs/usr/bin/su\t-\nsetuid\t/usr/bin/su\t-\n' >"${SAMPLES}/snapshot-4"
+check "container image layers don't count" "" "$(audit_findings "${SAMPLES}/baseline-4" "${SAMPLES}/snapshot-4")"
+printf 'setuid\t/usr/local/bin/backdoor\t-\n' >>"${SAMPLES}/snapshot-4"
+check "a setuid program outside them still does" "setuid	added	/usr/local/bin/backdoor" "$(audit_findings "${SAMPLES}/baseline-4" "${SAMPLES}/snapshot-4")"
+check "the scan skips containerd's image store" "ok" "$(grep -q -- '-path /var/lib/containerd' <<<"$(declare -f audit_setuid)" && echo ok)"
+
 ALERTS="${SAMPLES}/alerts"
 # shellcheck disable=SC2317,SC2329
 send_alert() { echo "$1" >>"${ALERTS}"; }

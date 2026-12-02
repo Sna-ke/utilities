@@ -25,7 +25,7 @@
 # The version of every script in host/ and the component folders. Every pull request that changes one
 # raises it and adds a line to host/CHANGELOG.md; CI checks both (github-runner/tests/version-check.sh).
 # shellcheck disable=SC2034 # read by the scripts that source this file
-TOOLS_VERSION="2.2.0"
+TOOLS_VERSION="2.2.1"
 # Where self-update and the installer get new versions.
 TOOLS_REPO="${TOOLS_REPO:-Sna-ke/utilities}"
 TOOLS_BRANCH="${TOOLS_BRANCH:-main}"
@@ -630,10 +630,12 @@ audit_services() {
     awk '$1 !~ /^actions\.runner\./ && $1 ~ /\.(service|timer|socket|path)$/ { printf "services\t%s\t-\n", $1 }'
 }
 
-# Programs that run with their owner's rights (setuid or setgid), outside Docker and the GitHub runners'
-# work folders (/home/runner).
+# Programs that run with their owner's rights (setuid or setgid), outside the GitHub runners' work folders
+# (/home/runner) and container images: Docker keeps image layers in /var/lib/docker, or in
+# /var/lib/containerd with containerd's image store, and they change with every image pulled or pruned.
 audit_setuid() {
-  find / -xdev \( -path /proc -o -path /sys -o -path /home/runner -o -path /var/lib/docker -o -path /snap \) -prune \
+  find / -xdev \( -path /proc -o -path /sys -o -path /home/runner -o -path /var/lib/docker -o -path /var/lib/containerd \
+    -o -path /snap \) -prune \
     -o -type f -perm /6000 -print 2>/dev/null | awk '{ printf "setuid\t%s\t-\n", $0 }'
 }
 
@@ -1060,7 +1062,7 @@ check_swap() {
 
 # hostctl itself: a newer version on main may fix problems this machine has.
 check_tools_version() {
-  local latest blobs
+  local latest blobs installed main_version
   local -a components folders
   mapfile -t components < <(installed_components)
   mapfile -t folders < <(tool_folders "${components[@]}")
@@ -1072,7 +1074,15 @@ check_tools_version() {
   blobs="$(blobs_at "${latest}" "${folders[@]}" 2>/dev/null || true)"
   if files_match "${TOOLS_DIR}" "${blobs}"; then
     record PASS "hostctl version" "$(installed_version), up to date"
+    return
+  fi
+  installed="$(installed_version)"
+  main_version="$(file_at "${latest}" host/host-lib.sh 2>/dev/null | version_from_text || true)"
+  if [[ ${installed} == "${main_version}" || -z ${main_version} ||
+    "$(printf '%s\n' "${installed}" "${main_version}" | sort -V | tail -n 1)" == "${main_version}" ]]; then
+    record WARN "hostctl version" "${installed} installed, main has ${main_version:-changes}: sudo hostctl self-update"
   else
-    record WARN "hostctl version" "$(installed_version) installed, newer on main: sudo hostctl self-update"
+    # Installed from a branch ahead of main: self-update would go back to main's older scripts.
+    record WARN "hostctl version" "${installed} installed (from a branch); main has ${main_version}: wait for main before self-update"
   fi
 }
