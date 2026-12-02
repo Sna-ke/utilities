@@ -101,7 +101,9 @@ install_base_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
   apt-get full-upgrade -yq
-  apt-get install -yq ca-certificates curl git jq unzip ufw unattended-upgrades libicu-dev
+  # libicu-dev: .NET's globalization. libatomic1: Node.js 26's Linux build links it, and Ubuntu's server
+  # images leave it out; without it actions/setup-node fails with exit code 127.
+  apt-get install -yq ca-certificates curl git jq unzip ufw unattended-upgrades libicu-dev libatomic1
 }
 
 # Daily security updates (Ubuntu's unattended-upgrades). The weekly full update is schedule_tool_jobs.
