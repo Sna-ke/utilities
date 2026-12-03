@@ -21,14 +21,15 @@ load_components "$(dirname "${HOST_DIR}")"
 # ---------------------------------------------------------------------------------------------
 
 # Prints the audit findings for a baseline and snapshot file. A baseline from before 2.0.0 is compared
-# without the sections that moved (hostctl's files were ghrunner's).
+# without the sections that moved (hostctl's files were ghrunner's). Container image layers in
+# /var/lib/containerd, which baselines from before 2.2.1 hold, are left out: they aren't audited.
 audit_findings() {
   local baseline="$1" snapshot="$2"
   if [[ "$(head -n 1 "${baseline}")" == "${AUDIT_FORMAT_1}" ]]; then
     audit_diff "${baseline}" "${snapshot}" | awk -F'\t' '$1 != "ghrunner" && $1 != "tools"'
   else
     audit_diff "${baseline}" "${snapshot}"
-  fi
+  fi | awk -F'\t' '!($1 == "setuid" && index($3, "/var/lib/containerd/") == 1)'
 }
 
 # hostctl audit [--accept | --notify | --before-setup]: compares this machine with the baseline and lists
@@ -72,11 +73,12 @@ audit() {
     --before-setup)
       if [[ -n ${findings} ]]; then audit_table "${findings}"; fi
       blocking="$(awk -F'\t' '$1 != "logins"' <<<"${findings}")"
-      [[ -z ${blocking} ]]
+      # exit, not a failing test: the ERR trap would print a second, confusing error
+      if [[ -n ${blocking} ]]; then exit 1; fi
       ;;
     --notify)
       audit_record "${findings}" yes
-      [[ -z ${findings} ]]
+      if [[ -n ${findings} ]]; then exit 1; fi
       ;;
     *)
       audit_record "${findings}"
@@ -97,8 +99,8 @@ audit() {
 # ---------------------------------------------------------------------------------------------
 
 # hostctl update [--scheduled]: upgrades every package (Docker's too), never reboots, and warns when a
-# new kernel waits for a reboot; then each component reports (the runner: versions against the latest
-# release). --scheduled (the weekly timer) first lets each component pause its work (the runner waits
+# new kernel waits for a reboot; then each component upgrades its own software (Portainer: the newest
+# image of its tag) and reports (the runner: versions against the latest release). --scheduled (the weekly timer) first lets each component pause its work (the runner waits
 # until no job is running), and alerts instead of printing.
 update() {
   require_root
@@ -131,6 +133,8 @@ update() {
   else
     clear_attention reboot
   fi
+  # A failure stops here, so the timer's service shows as failed and doctor reports it.
+  call_hooks upgrade
   call_hooks update_report
 }
 
@@ -325,10 +329,23 @@ Commands                What it does                                            
   prune                 run the weekly Docker clean-up now, show the space freed           yes
   version               installed version, and whether main has a newer one                no
   self-update [--yes]   update from main, after showing what changed                       yes
+  unit-failed <unit>    (systemd runs this) alert that a service stopped restarting        yes
   help                  this text                                                          no
 
-Components add their own command: ghrunner (GitHub runners).
+Components add their own command: ghrunner (GitHub runners), portainerctl (Portainer).
 EOF
+}
+
+# hostctl unit-failed <unit>: run by systemd (hostctl-unit-failed@.service) when a service failed
+# repeatedly and systemd stopped restarting it. Alerts (Pushover) and leaves a notice for the next login.
+unit_failed() {
+  require_root
+  [[ $# -eq 1 ]] || die "usage: hostctl unit-failed <unit>"
+  local unit="$1" message fix="sudo systemctl restart '$1'"
+  [[ ${unit} != actions.runner.* ]] || fix="sudo ghrunner restart"
+  message="${unit} failed again and again, so systemd stopped restarting it. Why: sudo journalctl -u '${unit}' -n 60 --no-pager. Then: ${fix}"
+  printf '%s\n' "${message}" | set_attention "unit-${unit}"
+  send_alert "service stopped" "${message}" 1
 }
 
 # Runs the command named on the command line.
@@ -343,6 +360,7 @@ main() {
     prune) prune "$@" ;;
     version | --version) version "$@" ;;
     self-update) self_update "$@" ;;
+    unit-failed) unit_failed "$@" ;;
     help | -h | --help) usage ;;
     *) usage >&2 && die "unknown command '${command}'" ;;
   esac

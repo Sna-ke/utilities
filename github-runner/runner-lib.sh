@@ -318,6 +318,96 @@ configure_runners() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Keeping runner services up
+# ---------------------------------------------------------------------------------------------
+
+# The drop-in file name every runner service gets, in <SYSTEMD_DIR>/<unit>.d/.
+RUNNER_DROPIN_NAME="10-hostctl-restart.conf"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+
+# Prints the drop-in: a runner that crashes comes back by itself after 30 seconds. If it fails 4 times
+# within 15 minutes, systemd stops trying and hostctl alerts (hostctl-unit-failed@, from setup-host.sh).
+# GitHub's own service file has no restart policy, so without this a crash leaves the runner offline.
+runner_dropin() {
+  cat <<'EOF'
+# Written by hostctl (github-runner): restart a crashed runner; alert if it keeps failing.
+[Unit]
+StartLimitIntervalSec=15min
+StartLimitBurst=4
+OnFailure=hostctl-unit-failed@%n.service
+
+[Service]
+Restart=on-failure
+RestartSec=30s
+EOF
+}
+
+# Prints the runner services without the current drop-in, one per line (root only).
+units_without_restart_policy() {
+  local unit wanted
+  wanted="$(runner_dropin)"
+  while IFS=$'\t' read -r unit _; do
+    [[ -n ${unit} ]] || continue
+    if [[ "$(cat "${SYSTEMD_DIR}/${unit}.d/${RUNNER_DROPIN_NAME}" 2>/dev/null)" != "${wanted}" ]]; then
+      echo "${unit}"
+    fi
+  done < <(runner_units)
+}
+
+# Gives every runner service the drop-in. Running runners keep running: systemd reads it on reload.
+ensure_restart_policy() {
+  local unit changed=0
+  while read -r unit; do
+    [[ -n ${unit} ]] || continue
+    install -d -m 0755 "${SYSTEMD_DIR}/${unit}.d"
+    runner_dropin >"${SYSTEMD_DIR}/${unit}.d/${RUNNER_DROPIN_NAME}"
+    changed=$((changed + 1))
+  done < <(units_without_restart_policy)
+  if ((changed > 0)); then
+    systemctl daemon-reload
+    note "${changed} runner service(s) now restart by themselves after a crash"
+  fi
+}
+
+# Starts every runner service that isn't running (one systemd gave up on, or one stopped by hand),
+# clearing its failed state and its login notice.
+start_stopped_runners() {
+  local unit state name started=0
+  while IFS=$'\t' read -r unit state; do
+    [[ -n ${unit} && ${state} != "active" ]] || continue
+    name="$(unit_identity "${unit}" | cut -f1)"
+    systemctl reset-failed "${unit}" 2>/dev/null || true
+    if systemctl start "${unit}"; then
+      clear_attention "unit-${unit}"
+      note "${name}: started"
+      started=$((started + 1))
+    else
+      note "${name}: didn't start. Why: sudo journalctl -u '${unit}' -n 60 --no-pager"
+    fi
+  done < <(runner_units)
+  if ((started == 0)); then note "every runner was already running"; fi
+}
+
+# Restarts the runner named <name> (as ghrunner status shows it), unless it's running a job: a restart
+# would cancel the job.
+restart_runner() {
+  local name="$1" unit
+  unit="$(while IFS=$'\t' read -r unit _; do
+    [[ -n ${unit} ]] || continue
+    if [[ "$(unit_identity "${unit}" | cut -f1)" == "${name}" ]]; then echo "${unit}"; fi
+  done < <(runner_units))"
+  [[ -n ${unit} ]] || die "no runner named ${name} here (ghrunner status)"
+  if unit_in_list "${unit}" "$(busy_units)"; then
+    note "${name}: running a job, so not restarted (that would cancel it); try again when it's idle"
+    return
+  fi
+  systemctl reset-failed "${unit}" 2>/dev/null || true
+  systemctl restart "${unit}"
+  clear_attention "unit-${unit}"
+  note "${name}: restarted"
+}
+
+# ---------------------------------------------------------------------------------------------
 # Download, register, unregister
 # ---------------------------------------------------------------------------------------------
 
@@ -413,6 +503,7 @@ register_runner() {
   prepare_tool_cache
   write_runner_env "${directory}" || true
   (cd "${directory}" && ./svc.sh install "${RUNNER_USER}" >/dev/null && ./svc.sh start >/dev/null)
+  ensure_restart_policy
 }
 
 # Changes a runner's labels by unregistering and registering it again in the same folder, which keeps
@@ -780,9 +871,15 @@ check_runner_services() {
     unit_identity "${unit}" | cut -f1
   done | paste -sd, -)"
   if [[ -n ${stopped} ]]; then
-    record FAIL "Runner services" "not active: ${stopped}"
+    record FAIL "Runner services" "not active: ${stopped} (sudo ghrunner restart)" fix
   else
     record PASS "Runner services" "$(wc -l <<<"${units}") active"
+  fi
+  if [[ ${EUID} -ne 0 ]]; then return; fi
+  if [[ -n "$(units_without_restart_policy)" ]]; then
+    record WARN "Runner restarts" "some runners stay down after a crash" fix
+  else
+    record PASS "Runner restarts" "a crashed runner restarts in 30s; alerts if it keeps failing"
   fi
 }
 
@@ -911,6 +1008,9 @@ runner_setup() {
   log "Runner settings (.env)"
   configure_runners
   note "all runners up to date"
+  log "Runner services"
+  ensure_restart_policy
+  start_stopped_runners
 }
 
 # hostctl hook: the ghrunner command.

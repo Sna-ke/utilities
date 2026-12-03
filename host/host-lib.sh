@@ -11,6 +11,8 @@
 #   install_commands  link the component's commands into /usr/local/bin
 #   checks            add rows to "hostctl doctor" (with record)
 #   pause, resume     stop and restart work around the weekly update (pause fails to skip the update)
+#   upgrade           after the packages, bring the component's own software up to date (Portainer:
+#                     the newest image of its tag)
 #   update_report     print the component's part of "hostctl update"
 #   prune_level       "full" (CI: volumes too) or "images" (production: never volumes)
 #   firewall_allowed  ports besides SSH the component opens, e.g. "9443/tcp" (doctor accepts them)
@@ -23,7 +25,7 @@
 # The version of every script in host/ and the component folders. Every pull request that changes one
 # raises it and adds a line to host/CHANGELOG.md; CI checks both (github-runner/tests/version-check.sh).
 # shellcheck disable=SC2034 # read by the scripts that source this file
-TOOLS_VERSION="2.0.0"
+TOOLS_VERSION="2.3.0"
 # Where self-update and the installer get new versions.
 TOOLS_REPO="${TOOLS_REPO:-Sna-ke/utilities}"
 TOOLS_BRANCH="${TOOLS_BRANCH:-main}"
@@ -54,6 +56,8 @@ KERNEL_SETTINGS=(
 # Components: <name>:<folder>:<library>:<hook prefix>.
 TOOLS_COMPONENTS=(
   github-runner:github-runner:runner-lib.sh:runner
+  portainer-server:portainer:portainer-lib.sh:pserver
+  portainer-node:portainer:portainer-lib.sh:pnode
 )
 # What setup and resize couldn't do, with why and how to finish; printed at the end.
 STILL_TO_DO=()
@@ -146,6 +150,15 @@ register_components() {
   mv "${COMPONENTS_FILE}.new" "${COMPONENTS_FILE}"
 }
 
+# Removes components from the installed list (their own remove command has undone their setup).
+unregister_components() {
+  local component
+  [[ -f ${COMPONENTS_FILE} ]] || return 0
+  installed_components | grep -vxF -f <(printf '%s\n' "$@") >"${COMPONENTS_FILE}.new" || true
+  mv "${COMPONENTS_FILE}.new" "${COMPONENTS_FILE}"
+  for component in "$@"; do note "${component} removed from hostctl's components"; done
+}
+
 # Prints the folders a set of components needs: host first, then each component's folder, once.
 tool_folders() {
   local component
@@ -155,13 +168,34 @@ tool_folders() {
   } | awk '!seen[$0]++'
 }
 
-# Sources the libraries of the installed components from <root> (a checkout, a download or TOOLS_DIR).
+# True when setup-host.sh will migrate a pre-2.0.0 runner installation.
+legacy_runner_present() {
+  [[ -d /var/lib/ghrunner || -d /etc/ghrunner ]]
+}
+
+# Components setup-host.sh will load: newly requested ones, already registered ones, and any runner
+# found in the old 1.x layout. Include them all in a one-line install's verified download; otherwise
+# load_components and install_tools fail when adding Portainer to an existing runner VM.
+components_for_setup() {
+  {
+    printf '%s\n' "$@"
+    installed_components
+    if legacy_runner_present; then echo github-runner; fi
+  } | awk 'NF && !seen[$0]++'
+}
+
+# Sources the libraries of the installed components from <root> (a checkout, a download or TOOLS_DIR),
+# each library once (the Portainer server and node share one).
 load_components() {
-  local root="$1" component
+  local root="$1" component library
+  local -A loaded=()
   while read -r component; do
     [[ -n ${component} ]] || continue
+    library="${root}/$(component_field "${component}" folder)/$(component_field "${component}" library)"
+    [[ -z ${loaded[${library}]+set} ]] || continue
+    loaded["${library}"]=1
     # shellcheck source=/dev/null # the component libraries are checked on their own
-    . "${root}/$(component_field "${component}" folder)/$(component_field "${component}" library)"
+    . "${library}"
   done < <(installed_components)
 }
 
@@ -596,17 +630,19 @@ audit_services() {
     awk '$1 !~ /^actions\.runner\./ && $1 ~ /\.(service|timer|socket|path)$/ { printf "services\t%s\t-\n", $1 }'
 }
 
-# Programs that run with their owner's rights (setuid or setgid), outside Docker and the GitHub runners'
-# work folders (/home/runner).
+# Programs that run with their owner's rights (setuid or setgid), outside the GitHub runners' work folders
+# (/home/runner) and container images: Docker keeps image layers in /var/lib/docker, or in
+# /var/lib/containerd with containerd's image store, and they change with every image pulled or pruned.
 audit_setuid() {
-  find / -xdev \( -path /proc -o -path /sys -o -path /home/runner -o -path /var/lib/docker -o -path /snap \) -prune \
+  find / -xdev \( -path /proc -o -path /sys -o -path /home/runner -o -path /var/lib/docker -o -path /var/lib/containerd \
+    -o -path /snap \) -prune \
     -o -type f -perm /6000 -print 2>/dev/null | awk '{ printf "setuid\t%s\t-\n", $0 }'
 }
 
 # hostctl's own files and command links, by hash: only setup should change them.
 audit_tools() {
   local file
-  for file in /usr/local/bin/hostctl /usr/local/bin/ghrunner "${TOOLS_DIR}"/*/*.sh; do
+  for file in /usr/local/bin/hostctl /usr/local/bin/ghrunner /usr/local/bin/portainerctl "${TOOLS_DIR}"/*/*.sh; do
     if [[ -f ${file} ]]; then printf 'tools\t%s\t%s\n' "${file}" "$(git_blob_sha "${file}" | cut -c1-16)"; fi
   done
 }
@@ -1026,7 +1062,7 @@ check_swap() {
 
 # hostctl itself: a newer version on main may fix problems this machine has.
 check_tools_version() {
-  local latest blobs
+  local latest blobs installed main_version
   local -a components folders
   mapfile -t components < <(installed_components)
   mapfile -t folders < <(tool_folders "${components[@]}")
@@ -1038,7 +1074,15 @@ check_tools_version() {
   blobs="$(blobs_at "${latest}" "${folders[@]}" 2>/dev/null || true)"
   if files_match "${TOOLS_DIR}" "${blobs}"; then
     record PASS "hostctl version" "$(installed_version), up to date"
+    return
+  fi
+  installed="$(installed_version)"
+  main_version="$(file_at "${latest}" host/host-lib.sh 2>/dev/null | version_from_text || true)"
+  if [[ ${installed} == "${main_version}" || -z ${main_version} ||
+    "$(printf '%s\n' "${installed}" "${main_version}" | sort -V | tail -n 1)" == "${main_version}" ]]; then
+    record WARN "hostctl version" "${installed} installed, main has ${main_version:-changes}: sudo hostctl self-update"
   else
-    record WARN "hostctl version" "$(installed_version) installed, newer on main: sudo hostctl self-update"
+    # Installed from a branch ahead of main: self-update would go back to main's older scripts.
+    record WARN "hostctl version" "${installed} installed (from a branch); main has ${main_version}: wait for main before self-update"
   fi
 }

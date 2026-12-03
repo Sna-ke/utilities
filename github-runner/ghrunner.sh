@@ -161,6 +161,23 @@ unserviced_rows() {
 }
 
 # ghrunner status: each runner with its service state, idle or busy, and the job it is running.
+# ghrunner restart [runner...]: with no names, starts every runner that isn't running (e.g. one that
+# crashed until systemd gave up). With names (as ghrunner status shows them), restarts those, unless
+# they're running a job. Then shows the status.
+restart() {
+  require_root
+  local name
+  if (($# == 0)); then
+    log "Starting stopped runners"
+    start_stopped_runners
+  else
+    log "Restarting runners"
+    for name in "$@"; do restart_runner "${name}"; done
+  fi
+  echo
+  status
+}
+
 status() {
   no_arguments "$@"
   local rows
@@ -271,6 +288,7 @@ Commands              What it does                                              
   add <repo> [count]  register runners 1..count for a repository (count: auto)         yes
   delete <repo>       stop, unregister and remove a repository's runners               yes
   resize [repo]       after a VM resize: add, relabel or remove runners to fit         yes
+  restart [runner...] start runners that stopped; or restart these (not mid-job)       yes
   status              each runner: service, idle or busy, current job                  no
   stats [days]        jobs, results and durations (default 7 days), disk, memory       no
   help                this text                                                        no
@@ -293,6 +311,7 @@ main() {
     add) add "$@" ;;
     delete) delete "$@" ;;
     resize) resize "$@" ;;
+    restart) restart "$@" ;;
     status) status "$@" ;;
     stats) stats "$@" ;;
     doctor | audit | update | prune | version | --version | self-update) exec bash "${HOST_DIR}/hostctl.sh" "${command}" "$@" ;;

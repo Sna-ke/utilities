@@ -574,6 +574,16 @@ check "1.x baseline: the moved sections don't count" "" "$(audit_findings "${SAM
 printf 'sudo\t/etc/sudoers.d/extra\tdddd\n' >>"${SAMPLES}/snapshot-3"
 check "1.x baseline: a real change still does" "sudo	added	/etc/sudoers.d/extra" "$(audit_findings "${SAMPLES}/baseline-1" "${SAMPLES}/snapshot-3")"
 
+# A baseline from before 2.2.1 lists setuid files in container image layers (containerd's image store);
+# they changed with every image, and the audit leaves them out now, on either side.
+printf '%s\nsetuid\t/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/530/fs/usr/bin/su\t-\nsetuid\t/usr/bin/su\t-\n' \
+  "${AUDIT_FORMAT}" >"${SAMPLES}/baseline-4"
+printf 'setuid\t/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/6466/fs/usr/bin/su\t-\nsetuid\t/usr/bin/su\t-\n' >"${SAMPLES}/snapshot-4"
+check "container image layers don't count" "" "$(audit_findings "${SAMPLES}/baseline-4" "${SAMPLES}/snapshot-4")"
+printf 'setuid\t/usr/local/bin/backdoor\t-\n' >>"${SAMPLES}/snapshot-4"
+check "a setuid program outside them still does" "setuid	added	/usr/local/bin/backdoor" "$(audit_findings "${SAMPLES}/baseline-4" "${SAMPLES}/snapshot-4")"
+check "the scan skips containerd's image store" "ok" "$(grep -q -- '-path /var/lib/containerd' <<<"$(declare -f audit_setuid)" && echo ok)"
+
 ALERTS="${SAMPLES}/alerts"
 # shellcheck disable=SC2317,SC2329
 send_alert() { echo "$1" >>"${ALERTS}"; }
@@ -642,6 +652,40 @@ check "job table" "REPOSITORY  STARTED  COMPLETED  SUCCEEDED  FAILED  CANCELLED 
 groundcore  4        4          2          1       1          0      2m 20s
 mealplan    1        1          0          0       0          1      45s" "$(job_table repository "${EVENTS}" "${MAP}")"
 check "stats rejects a bad day count" "fails" "$(outcome stats 7x)"
+
+# Keeping runners up, with systemctl replaced: drop-ins, starting stopped runners, restarting by name.
+SYSTEMD_DIR="${SAMPLES}/systemd"
+STATE_DIR="${SAMPLES}/state"
+SYSTEMCTL_LOG="${SAMPLES}/systemctl.log"
+# shellcheck disable=SC2317,SC2329 # called by the library
+systemctl() { echo "$*" >>"${SYSTEMCTL_LOG}"; [[ $1 != "start" || $2 != "${M1}" || -z ${START_FAILS:-} ]]; }
+check "drop-in restarts a crash and alerts when systemd gives up" "OnFailure=hostctl-unit-failed@%n.service
+Restart=on-failure
+RestartSec=30s
+StartLimitBurst=4" "$(runner_dropin | grep -E '^(Restart|RestartSec|OnFailure|StartLimitBurst)=' | LC_ALL=C sort)"
+check "every runner lacks the drop-in at first" "3" "$(units_without_restart_policy | wc -l)"
+ensure_restart_policy >/dev/null
+check "drop-ins written, systemd reloaded" "daemon-reload" "$(cat "${SYSTEMCTL_LOG}")"
+check "drop-in where systemd looks for it" "ok" "$(outcome test -f "${SYSTEMD_DIR}/${M1}.d/10-hostctl-restart.conf")"
+: >"${SYSTEMCTL_LOG}"
+ensure_restart_policy >/dev/null
+check "drop-ins already there: no reload" "" "$(cat "${SYSTEMCTL_LOG}")"
+mkdir -p "${STATE_DIR}/attention"
+echo "stopped" >"${STATE_DIR}/attention/unit-${M1}"
+check "only the stopped runner is started" "    vps-mealplan-1: started" "$(start_stopped_runners)"
+check "its failed state is cleared first" "reset-failed ${M1}
+start ${M1}" "$(cat "${SYSTEMCTL_LOG}")"
+check "its login notice is cleared" "fails" "$(outcome test -f "${STATE_DIR}/attention/unit-${M1}")"
+check "a runner that won't start says where to look" "ok" \
+  "$(START_FAILS=yes start_stopped_runners | grep -q "didn't start. Why: sudo journalctl" && echo ok)"
+: >"${SYSTEMCTL_LOG}"
+check "a busy runner isn't restarted" "ok" "$(restart_runner vps-groundcore-1 | grep -q 'running a job' && echo ok)"
+check "nothing restarted while busy" "" "$(cat "${SYSTEMCTL_LOG}")"
+restart_runner vps-groundcore-2 >/dev/null
+check "an idle runner is restarted" "reset-failed ${G2}
+restart ${G2}" "$(cat "${SYSTEMCTL_LOG}")"
+check "an unknown runner" "fails" "$(outcome restart_runner vps-nope-1)"
+unset -f systemctl
 
 printf '%d passed, %d failed\n' "${PASSED}" "${FAILED}"
 ((FAILED == 0))
