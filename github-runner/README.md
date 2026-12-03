@@ -18,6 +18,7 @@ and `hostctl` come from the shared [host tools](../host/README.md); this folder 
 | Step | Result |
 | --- | --- |
 | Runners | Latest release, SHA-256 checked, one systemd service each, as the `runner` user (which can't log in over SSH) |
+| Restarts | A runner that crashes restarts by itself after 30 seconds. If it fails 4 times in 15 minutes, systemd stops trying and you get an alert (see When a runner stops) |
 | Sizing | Runners and labels to fit the machine (see Sizing) |
 | Tool locations | Each runner's `.env` tells setup actions where to install tools (see below). Existing runners get it too |
 | Clean-up | CI leaves volumes behind, so this host's weekly clean-up removes unused volumes too |
@@ -89,6 +90,7 @@ Whatever it can't do, it lists under "Still to do" with the reason and how to fi
 | `ghrunner add <repo> [count]` | Registers runners 1 to `count` for a repository, with the usual folders, names and labels. `count` defaults to the Sizing rule above. Runners that exist are kept | Yes |
 | `ghrunner delete <repo>` | Stops, uninstalls and unregisters that repository's runners, then deletes their folders | Yes |
 | `ghrunner resize [repo]` | After a VM resize: adds, relabels and removes runners to match the Sizing rule. Lists anything it couldn't do, with why and how, and exits 1 (see Resizing the VM) | Yes |
+| `ghrunner restart [runner...]` | No names: starts every runner that isn't running. With names (as `status` shows them): restarts those, skipping any in the middle of a job. Then shows the status | Yes |
 | `ghrunner status` | Each runner: service state, idle or busy, and the job it is running | No |
 | `ghrunner stats [days]` | From the journal, for the last 7 days or `days`: jobs started and completed, results and average time, per runner and per repository. Then disk use of `/` and Docker, memory, swap, the last clean-up and the last reboot | No |
 | `ghrunner help` | Lists the commands | No |
@@ -114,10 +116,27 @@ the journal, which needs sudo or membership of the `adm` group (Ubuntu's default
 
 | Check | Passes when | `--fix` fixes it |
 | --- | --- | --- |
-| Runner services | All active | No |
+| Runner services | All active | Yes (starts them; or `sudo ghrunner restart`) |
+| Runner restarts | Every runner service restarts by itself after a crash | Yes |
 | Sizing | Runners and labels fit the machine | Yes (runs `resize`) |
 | Private repositories | No runner serves a public repository (a pull request there would run as root here) | No: `sudo ghrunner delete <repo>` |
 | Tool locations | The tool cache exists, and every runner's `.env` is set | Yes |
+
+## When a runner stops
+
+`ghrunner status` shows it as `failed` / `stopped`, and GitHub shows it offline: jobs wait for the other runners.
+
+| What happened | What you see | What to do |
+| --- | --- | --- |
+| It crashed once (out of memory during a big build, a network blip) | Nothing: it's back within 30 seconds | Nothing |
+| It keeps crashing (4 times in 15 minutes) | A Pushover alert "service stopped", and a notice at your next SSH login | 1. See why: `sudo journalctl -u 'actions.runner.*<runner name>.service' -n 60 --no-pager` <br> 2. Fix the cause (below), then `sudo ghrunner restart` |
+| Someone stopped it | `inactive` in `status` | `sudo ghrunner restart` |
+
+| The journal says | Cause | Fix |
+| --- | --- | --- |
+| `status=9/KILL`, or `oom-kill` in `sudo journalctl -k` | Out of memory | `sudo ghrunner resize`; if it still fits on paper, fewer runners: `sudo ghrunner delete` and `add` with a smaller count |
+| "registration has been deleted", "runner has been removed" | GitHub dropped it (offline about 14 days, or removed in Settings) | `sudo ghrunner delete <repo>`, then `sudo ghrunner add <repo>` |
+| Anything else | | `sudo ghrunner restart`; if it fails again, `sudo reboot` (runners start with the VM) |
 
 ## Other commands
 

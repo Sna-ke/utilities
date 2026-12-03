@@ -329,10 +329,23 @@ Commands                What it does                                            
   prune                 run the weekly Docker clean-up now, show the space freed           yes
   version               installed version, and whether main has a newer one                no
   self-update [--yes]   update from main, after showing what changed                       yes
+  unit-failed <unit>    (systemd runs this) alert that a service stopped restarting        yes
   help                  this text                                                          no
 
 Components add their own command: ghrunner (GitHub runners), portainerctl (Portainer).
 EOF
+}
+
+# hostctl unit-failed <unit>: run by systemd (hostctl-unit-failed@.service) when a service failed
+# repeatedly and systemd stopped restarting it. Alerts (Pushover) and leaves a notice for the next login.
+unit_failed() {
+  require_root
+  [[ $# -eq 1 ]] || die "usage: hostctl unit-failed <unit>"
+  local unit="$1" message fix="sudo systemctl restart '$1'"
+  [[ ${unit} != actions.runner.* ]] || fix="sudo ghrunner restart"
+  message="${unit} failed again and again, so systemd stopped restarting it. Why: sudo journalctl -u '${unit}' -n 60 --no-pager. Then: ${fix}"
+  printf '%s\n' "${message}" | set_attention "unit-${unit}"
+  send_alert "service stopped" "${message}" 1
 }
 
 # Runs the command named on the command line.
@@ -347,6 +360,7 @@ main() {
     prune) prune "$@" ;;
     version | --version) version "$@" ;;
     self-update) self_update "$@" ;;
+    unit-failed) unit_failed "$@" ;;
     help | -h | --help) usage ;;
     *) usage >&2 && die "unknown command '${command}'" ;;
   esac

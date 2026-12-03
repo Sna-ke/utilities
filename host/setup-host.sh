@@ -503,6 +503,17 @@ schedule_tool_jobs() {
   log "Scheduling the weekly update and the daily audit"
   schedule_tool hostctl-update "${UPDATE_SCHEDULE}" "update --scheduled" "hostctl weekly full update"
   schedule_tool hostctl-audit "daily" "audit --notify" "hostctl daily audit"
+  # For any service with OnFailure=hostctl-unit-failed@%n.service (the runners): alert when systemd
+  # gives up restarting it.
+  cat >/etc/systemd/system/hostctl-unit-failed@.service <<EOF
+# Written by setup-host.sh.
+[Unit]
+Description=hostctl alert: %i stopped
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hostctl unit-failed %i
+EOF
   systemctl daemon-reload
   systemctl enable --now hostctl-update.timer hostctl-audit.timer >/dev/null 2>&1
   cat >/etc/update-motd.d/95-hostctl <<EOF

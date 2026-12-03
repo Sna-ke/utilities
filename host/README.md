@@ -66,6 +66,7 @@ branch before merging it: `curl -fsSL https://raw.githubusercontent.com/Sna-ke/u
 | `hostctl prune` | Runs the weekly clean-up now and shows the space freed | Yes |
 | `hostctl version` | The installed version and commit, the components, the latest on `main`, and whether they match | No |
 | `hostctl self-update [--yes]` | Updates to the latest `main`, after listing what changed (see Updating) | Yes |
+| `hostctl unit-failed <unit>` | Run by systemd, not by you: when a service with `OnFailure=hostctl-unit-failed@%n.service` (each GitHub runner) keeps failing and systemd stops restarting it, alerts and leaves a notice for your next login | Yes |
 | `hostctl help` | Lists the commands | No |
 
 ### What `doctor` checks
