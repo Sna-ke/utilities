@@ -729,5 +729,15 @@ restart ${G2}" "$(cat "${SYSTEMCTL_LOG}")"
 check "an unknown runner" "fails" "$(outcome restart_runner vps-nope-1)"
 unset -f systemctl
 
+# The runner's installdependencies.sh: quiet when it works, its output shown when it fails.
+mkdir -p "${SAMPLES}/deps-ok/bin" "${SAMPLES}/deps-bad/bin"
+printf '#!/bin/bash\necho "E: Unable to locate package libicu80" >&2\nexit 0\n' >"${SAMPLES}/deps-ok/bin/installdependencies.sh"
+printf '#!/bin/bash\necho "E: broken apt" >&2\nexit 1\n' >"${SAMPLES}/deps-bad/bin/installdependencies.sh"
+chmod +x "${SAMPLES}"/deps-*/bin/installdependencies.sh
+check "dependencies: quiet when they install" "" "$(install_runner_dependencies "${SAMPLES}/deps-ok" 2>&1)"
+DEPS_OUTPUT="$( (install_runner_dependencies "${SAMPLES}/deps-bad") 2>&1 || true)"
+check "dependencies: shown when they fail" "ok" "$(grep 'E: broken apt' >/dev/null <<<"${DEPS_OUTPUT}" && echo ok)"
+check "dependencies: a failure stops" "fails" "$(outcome install_runner_dependencies "${SAMPLES}/deps-bad")"
+
 printf '%d passed, %d failed\n' "${PASSED}" "${FAILED}"
 ((FAILED == 0))
