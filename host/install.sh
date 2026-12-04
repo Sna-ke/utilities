@@ -68,7 +68,8 @@ ask_token() {
     echo "${GITHUB_TOKEN}"
     return
   fi
-  printf '\nGitHub token, fine-grained with Administration: read and write on the runner repositories\n' >/dev/tty
+  printf '\nGitHub token, fine-grained: Administration: read and write on the runner repositories, or for an\n' >/dev/tty
+  printf 'organization (RUNNER_REPOS=org:<org>), Self-hosted runners: read and write\n' >/dev/tty
   printf '(hidden; kept in memory only; press Enter to paste a registration token per runner instead): ' >/dev/tty
   read -r -s token </dev/tty
   printf '\n' >/dev/tty

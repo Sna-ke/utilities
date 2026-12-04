@@ -50,6 +50,12 @@ check "unit name: hostname with a dash" "ci-vps-mealplan-3	mealplan	3" \
   "$(parse_unit_name actions.runner.Sna-ke-MealPlan.ci-vps-mealplan-3.service)"
 check "unit name: repository with a dot" "vps-example.com-1	example.com	1" \
   "$(parse_unit_name actions.runner.example-org-example.com.vps-example.com-1.service)"
+check "unit name: organization" "vps-exam-ple-1	exam-ple	1" \
+  "$(parse_unit_name actions.runner.Exam-ple.vps-exam-ple-1.service)"
+check "unit name: organization, escaped dashes" "vps-exam-ple-2	exam-ple	2" \
+  "$(parse_unit_name 'actions.runner.Exam\x2dple.vps\x2dexam\x2dple\x2d2.service')"
+check "unit name: organization without a dash" "ci-vps-snakeapps-1	snakeapps	1" \
+  "$(parse_unit_name actions.runner.SnakeApps.ci-vps-snakeapps-1.service)"
 check "unit name: not our convention" "fails" \
   "$(outcome parse_unit_name actions.runner.example-org-example-app.some-other-name.service)"
 check "unit identity: falls back to the bare name" "custom	unknown	-" \
@@ -83,10 +89,22 @@ check "repo: path traversal rejected" "fails" "$(outcome full_repository_name ..
 check "repo: nested path rejected" "fails" "$(outcome full_repository_name a/b/c)"
 check "repo: spaces rejected" "fails" "$(outcome full_repository_name 'foo bar')"
 check "repo: slug" "groundcore" "$(repository_slug Sna-ke/GroundCore)"
-check "repo match: name only" "ok" "$(outcome repository_matches groundcore Sna-ke/GroundCore)"
-check "repo match: owner and name" "ok" "$(outcome repository_matches sna-ke/GROUNDCORE Sna-ke/GroundCore)"
-check "repo match: other owner" "fails" "$(outcome repository_matches example-org/GroundCore Sna-ke/GroundCore)"
-check "repo match: prefix is not a match" "fails" "$(outcome repository_matches ground Sna-ke/GroundCore)"
+check "target match: case ignored" "ok" "$(outcome target_matches sna-ke/GROUNDCORE Sna-ke/GroundCore)"
+check "target match: other owner" "fails" "$(outcome target_matches example-org/GroundCore Sna-ke/GroundCore)"
+check "target match: an organization isn't its namesake repository" "fails" "$(outcome target_matches groundcore Sna-ke/GroundCore)"
+check "target: repository" "Sna-ke/MealPlan" "$(runner_target MealPlan)"
+check "target: organization" "Exam-ple" "$(runner_target org:Exam-ple)"
+check "target: organization name with a slash" "fails" "$(outcome runner_target org:a/b)"
+check "target: organization name ending in a dash" "fails" "$(outcome runner_target org:exam-)"
+check "target: empty organization" "fails" "$(outcome runner_target org:)"
+check "target: organization slug" "exam-ple" "$(repository_slug Exam-ple)"
+check "target: API paths" $'repos/Sna-ke/MealPlan\norgs/Exam-ple' "$(target_api_path Sna-ke/MealPlan; target_api_path Exam-ple)"
+check "target: as an argument" $'Sna-ke/MealPlan\n--org Exam-ple' "$(target_argument Sna-ke/MealPlan; target_argument Exam-ple)"
+check "target: in messages" "organization Exam-ple" "$(target_label Exam-ple)"
+check "arguments: --org with a count" $'Exam-ple\n2' "$(target_and_rest --org Exam-ple 2)"
+check "arguments: org: form" "Exam-ple" "$(target_and_rest org:Exam-ple)"
+check "arguments: repository" $'Sna-ke/MealPlan\n1' "$(target_and_rest MealPlan 1)"
+check "arguments: --org without a name" "fails" "$(outcome target_and_rest --org)"
 
 # config.sh writes .runner with a UTF-8 byte-order mark.
 mkdir -p "${SAMPLES}/groundcore-1" "${SAMPLES}/ghes-1" "${SAMPLES}/broken-1"
@@ -94,6 +112,11 @@ printf '\xEF\xBB\xBF{\n  "agentId": 12,\n  "agentName": "vps-groundcore-1",\n  "
   >"${SAMPLES}/groundcore-1/.runner"
 printf '{"gitHubUrl": "https://ghe.example.com/example-org/example-app/"}' >"${SAMPLES}/ghes-1/.runner"
 printf '{"agentName": "x"}' >"${SAMPLES}/broken-1/.runner"
+mkdir -p "${SAMPLES}/exam-ple-1" "${SAMPLES}/deep-1"
+printf '{"gitHubUrl": "https://github.com/Exam-ple"}' >"${SAMPLES}/exam-ple-1/.runner"
+printf '{"gitHubUrl": "https://github.com/a/b/c"}' >"${SAMPLES}/deep-1/.runner"
+check ".runner of an organization" "Exam-ple" "$(runner_repository "${SAMPLES}/exam-ple-1")"
+check ".runner with a longer path" "fails" "$(outcome runner_repository "${SAMPLES}/deep-1")"
 check ".runner with byte-order mark" "Sna-ke/GroundCore" "$(runner_repository "${SAMPLES}/groundcore-1")"
 check ".runner agent name" "vps-groundcore-1" "$(runner_config_value "${SAMPLES}/groundcore-1/.runner" agentName)"
 check ".runner on another host, trailing slash" "example-org/example-app" "$(runner_repository "${SAMPLES}/ghes-1")"
@@ -342,6 +365,17 @@ check "runner folders of a repository, numeric order" "1	${RUNNER_HOME}/groundco
 10	${RUNNER_HOME}/groundcore-10" "$(repository_runner_dirs Sna-ke/groundcore)"
 check "repositories with runners" $'Sna-ke/GroundCore\nSna-ke/MealPlan' "$(repositories_with_runners)"
 
+# What setup sizes: RUNNER_REPOS, plus what's here; GroundCore only on a VM with neither.
+check "setup: keeps what's here, doesn't add the default" $'Sna-ke/GroundCore\nSna-ke/MealPlan' "$(RUNNER_REPOS='' setup_targets)"
+check "setup: adds an organization" $'Exam-ple\nSna-ke/GroundCore\nSna-ke/MealPlan' "$(RUNNER_REPOS='org:Exam-ple' setup_targets)"
+check "setup: a new VM gets the default" "Sna-ke/GroundCore" "$(RUNNER_HOME="${SAMPLES}/empty-home" RUNNER_REPOS='' setup_targets)"
+check "setup: a new VM, organization only" "Exam-ple" "$(RUNNER_HOME="${SAMPLES}/empty-home" RUNNER_REPOS='org:Exam-ple' setup_targets)"
+check "setup: a bad name stops it" "fails" "$(RUNNER_REPOS='org:-x' outcome setup_targets)"
+sample_runner exam-ple-1 Exam-ple exam-ple-ci,exam-ple-stack unit-o1
+check "organization runner folders" "1	${RUNNER_HOME}/exam-ple-1" "$(repository_runner_dirs exam-ple)"
+check "targets with runners, organization included" $'Exam-ple\nSna-ke/GroundCore\nSna-ke/MealPlan' "$(repositories_with_runners)"
+rm -rf "${RUNNER_HOME}/exam-ple-1"
+
 # Stand-ins for everything that would touch GitHub, systemd or the network.
 ACTIONS="${SAMPLES}/actions"
 # shellcheck disable=SC2317,SC2329
@@ -476,6 +510,14 @@ check "visibility: public" "public" "$(visibility_from_response 200 '{"private":
 check "visibility: private (with a token)" "private" "$(visibility_from_response 200 '{"private": true}')"
 check "visibility: hidden means private" "private" "$(visibility_from_response 404 '{"message": "Not Found"}')"
 check "visibility: rate limited" "unknown" "$(visibility_from_response 403 '{}')"
+check "organization: no public repositories" "private" "$(org_visibility_from_response 200 '[]' unknown)"
+check "organization: public ones, kept out of the runners" "private" "$(org_visibility_from_response 200 '[{"name":"x"}]' no)"
+check "organization: public ones, let in" "public" "$(org_visibility_from_response 200 '[{"name":"x"}]' yes)"
+check "organization: public ones, can't check (no token)" "public" "$(org_visibility_from_response 200 '[{"name":"x"}]' unknown)"
+check "organization: not found" "unknown" "$(org_visibility_from_response 404 '{"message":"Not Found"}' unknown)"
+check "organization: unreadable answer" "unknown" "$(org_visibility_from_response 200 'oops' unknown)"
+check "organization: why, with the fix" "ok" "$(public_why Exam-ple | grep -q 'Runner groups > Default' && echo ok)"
+check "no token: Default group unknown" "unknown" "$(GITHUB_TOKEN='' default_group_allows_public Exam-ple)"
 
 # setup-host.sh's functions (it only runs when executed, not when sourced).
 # shellcheck source=SCRIPTDIR/../../host/setup-host.sh
@@ -677,9 +719,9 @@ check "its failed state is cleared first" "reset-failed ${M1}
 start ${M1}" "$(cat "${SYSTEMCTL_LOG}")"
 check "its login notice is cleared" "fails" "$(outcome test -f "${STATE_DIR}/attention/unit-${M1}")"
 check "a runner that won't start says where to look" "ok" \
-  "$(START_FAILS=yes start_stopped_runners | grep -q "didn't start. Why: sudo journalctl" && echo ok)"
+  "$(START_FAILS=yes start_stopped_runners | grep "didn't start. Why: sudo journalctl" >/dev/null && echo ok)"
 : >"${SYSTEMCTL_LOG}"
-check "a busy runner isn't restarted" "ok" "$(restart_runner vps-groundcore-1 | grep -q 'running a job' && echo ok)"
+check "a busy runner isn't restarted" "ok" "$(restart_runner vps-groundcore-1 | grep 'running a job' >/dev/null && echo ok)"
 check "nothing restarted while busy" "" "$(cat "${SYSTEMCTL_LOG}")"
 restart_runner vps-groundcore-2 >/dev/null
 check "an idle runner is restarted" "reset-failed ${G2}
