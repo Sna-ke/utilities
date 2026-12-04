@@ -3,24 +3,33 @@
 # runners, its doctor checks, and its hostctl hooks (prefix "runner", see host/host-lib.sh). Sourced by
 # ghrunner.sh and by hostctl, after host/host-lib.sh; never run on its own.
 #
-# Conventions:
-#   - runners live in /home/runner/<repo-lowercase>-<n>
-#   - runner names are <hostname>-<repo-lowercase>-<n>
-#   - labels are <repo>-ci, plus <repo>-stack on runner 1 when the machine has 6 GB of RAM or more
+# Runners serve a target: one repository ("owner/repo"), or a GitHub organization ("org"), whose runners
+# serve every private repository in it. A target is GitHub's path for it, so its URL is
+# https://github.com/<target>; on the command line an organization is "--org <org>" (or "org:<org>").
+#
+# Conventions (<slug> is the repository's or organization's name, lower case):
+#   - runners live in /home/runner/<slug>-<n>
+#   - runner names are <hostname>-<slug>-<n>
+#   - labels are <slug>-ci, plus <slug>-stack on runner 1 when the machine has 6 GB of RAM or more
 #   - each runner's .runner file holds gitHubUrl; its systemd unit is actions.runner.*
 #   - each runner's .env file sets where tools install (runner_env_settings), because the setup actions
 #     assume GitHub's own runner image, where system folders are writable
 #
 # Settings (environment variables, all optional):
-#   RUNNER_REPOS        [GroundCore]  repositories to serve, comma-separated ("repo" or "owner/repo")
+#   RUNNER_REPOS        [none]        targets for setup to add, comma-separated: "repo", "owner/repo" or
+#                                     "org:<org>". Setup also keeps every target already here. On a VM with
+#                                     no runners and no RUNNER_REPOS: DEFAULT_RUNNER_REPOS (GroundCore).
 #   GITHUB_OWNER        [Sna-ke]      owner of repositories given without one
-#   RUNNER_COUNT        [auto]        runners per repository; auto = one per 5 GB of RAM and 3 cores, at least 1
-#   STACK_LABEL         [auto]        add <repo>-stack to runner 1; auto = yes with 6 GB of RAM or more
-#   RUNNER_NAME_PREFIX  [hostname]    runner names are <prefix>-<repo>-<n>
-#   GITHUB_TOKEN        [none]        fine-grained token (Administration: read and write) for registering;
-#                                     never written to disk. Without it, setup asks you to paste tokens.
+#   RUNNER_COUNT        [auto]        runners per target; auto = one per 5 GB of RAM and 3 cores, at least 1
+#   STACK_LABEL         [auto]        add <slug>-stack to runner 1; auto = yes with 6 GB of RAM or more
+#   RUNNER_NAME_PREFIX  [hostname]    runner names are <prefix>-<slug>-<n>
+#   GITHUB_TOKEN        [none]        fine-grained token for registering, never written to disk. Repository:
+#                                     Administration: read and write. Organization (resource owner the
+#                                     organization): Self-hosted runners: read and write. Without it, setup
+#                                     asks you to paste registration tokens.
 
-RUNNER_REPOS="${RUNNER_REPOS:-GroundCore}"
+RUNNER_REPOS="${RUNNER_REPOS:-}"
+DEFAULT_RUNNER_REPOS="GroundCore"
 GITHUB_OWNER="${GITHUB_OWNER:-Sna-ke}"
 RUNNER_COUNT="${RUNNER_COUNT:-auto}"
 STACK_LABEL="${STACK_LABEL:-auto}"
@@ -88,8 +97,46 @@ full_repository_name() {
   echo "${owner}/${repository}"
 }
 
-# The lower-case repository name used in folder names, runner names and labels ("Sna-ke/GroundCore"
-# gives "groundcore").
+# Turns what a person typed into a target: "org:<org>" gives the organization's name; anything else goes
+# through full_repository_name and gives "owner/repo".
+runner_target() {
+  local input="$1"
+  if [[ ${input} == org:* ]]; then
+    input="${input#org:}"
+    [[ ${input} =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "not a GitHub organization name: '${input}'"
+    echo "${input}"
+  else
+    full_repository_name "${input}"
+  fi
+}
+
+# True when a target is an organization (no "/").
+is_org_target() {
+  [[ $1 != */* ]]
+}
+
+# The REST API path of a target: repos/<owner>/<repo> or orgs/<org>.
+target_api_path() {
+  if is_org_target "$1"; then echo "orgs/$1"; else echo "repos/$1"; fi
+}
+
+# How commands name a target: "owner/repo", or "--org <org>".
+target_argument() {
+  if is_org_target "$1"; then echo "--org $1"; else echo "$1"; fi
+}
+
+# How messages name a target: "owner/repo", or "organization <org>".
+target_label() {
+  if is_org_target "$1"; then echo "organization $1"; else echo "$1"; fi
+}
+
+# True when two targets are the same (GitHub names ignore case).
+target_matches() {
+  [[ "$(tr '[:upper:]' '[:lower:]' <<<"$1")" == "$(tr '[:upper:]' '[:lower:]' <<<"$2")" ]]
+}
+
+# The lower-case repository or organization name used in folder names, runner names and labels
+# ("Sna-ke/GroundCore" gives "groundcore", an organization "Exam-ple" gives "exam-ple").
 repository_slug() {
   local full="$1"
   tr '[:upper:]' '[:lower:]' <<<"${full##*/}"
@@ -101,34 +148,27 @@ runner_config_value() {
   jq -r --arg key "${key}" '.[$key] // empty' "${file}"
 }
 
-# True when a runner's "owner/repo" is the repository the user named: compares the whole name when
-# they gave an owner, else just the repository part. GitHub names ignore case.
-repository_matches() {
-  local wanted runner
-  wanted="$(tr '[:upper:]' '[:lower:]' <<<"$1")"
-  runner="$(tr '[:upper:]' '[:lower:]' <<<"$2")"
-  if [[ ${wanted} == */* ]]; then [[ ${runner} == "${wanted}" ]]; else [[ ${runner##*/} == "${wanted}" ]]; fi
-}
-
-# Prints "owner/repo" for the runner in <directory>, from the gitHubUrl in its .runner file.
+# Prints the target ("owner/repo" or "org") of the runner in <directory>, from the gitHubUrl in its
+# .runner file.
 runner_repository() {
   local url
   url="$(runner_config_value "$1/.runner" gitHubUrl)"
   url="${url%/}"
-  [[ ${url} == *://*/*/* ]] || return 1
+  [[ ${url} == *://*/* ]] || return 1
   url="${url#*://*/}"
+  [[ ${url} =~ ^[^/]+(/[^/]+)?$ ]] || return 1
   echo "${url}"
 }
 
-# Prints "<n>\t<folder>" for each runner of a repository ("owner/repo") on this machine, lowest number first:
-# folders whose .runner names the repository and whose name is <repo-lowercase>-<n>.
+# Prints "<n>\t<folder>" for each runner of a target on this machine, lowest number first: folders whose
+# .runner names the target and whose name is <slug>-<n>.
 repository_runner_dirs() {
   local full="$1" slug directory base index
   slug="$(repository_slug "${full}")"
   for directory in "${RUNNER_HOME}"/*/; do
     directory="${directory%/}"
     [[ -f ${directory}/.runner ]] || continue
-    repository_matches "${full}" "$(runner_repository "${directory}" || true)" || continue
+    target_matches "${full}" "$(runner_repository "${directory}" || true)" || continue
     base="${directory##*/}"
     index="${base#"${slug}"-}"
     [[ ${index} != "${base}" && ${index} =~ ^[0-9]+$ ]] || continue
@@ -136,7 +176,7 @@ repository_runner_dirs() {
   done | sort -n
 }
 
-# Prints "owner/repo" of every repository with runners on this machine, once each.
+# Prints every target with runners on this machine, once each.
 repositories_with_runners() {
   local directory
   for directory in "${RUNNER_HOME}"/*/; do
@@ -165,9 +205,67 @@ repository_visibility() {
   visibility_from_response "${response##*$'\n'}" "${response%$'\n'*}"
 }
 
-# Why runners are never registered for a public repository, for messages.
-PUBLIC_REPOSITORY_WHY="it is a public repository: anyone can open a pull request there, and on a self-hosted \
-runner its workflow would run as root on this VM. Use GitHub's hosted runners for it."
+# Prints "yes" or "no" for whether an organization's Default runner group lets public repositories use
+# its runners, from GitHub with GITHUB_TOKEN; "unknown" without one or when GitHub doesn't say.
+default_group_allows_public() {
+  [[ -n ${GITHUB_TOKEN:-} ]] || {
+    echo "unknown"
+    return
+  }
+  curl -fsSL --max-time 20 -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/orgs/$1/actions/runner-groups" 2>/dev/null |
+    jq -r '[.runner_groups[] | select(.default)][0].allows_public_repositories // empty
+      | if . then "yes" else "no" end' 2>/dev/null | grep -x 'yes\|no' || echo "unknown"
+}
+
+# Turns GitHub's answer to GET /orgs/<org>/repos?type=public (<HTTP status> and <body>) and the Default
+# runner group's setting (yes, no, unknown) into "public", "private" or "unknown". "private": no public
+# repository could use the runners: there is none, or the Default group keeps them out.
+org_visibility_from_response() {
+  local status="$1" body="$2" group="$3" count
+  [[ ${status} == "200" ]] || {
+    echo "unknown"
+    return
+  }
+  count="$(jq 'length' <<<"${body}" 2>/dev/null || echo "")"
+  if [[ ${count} == "0" || ${group} == "no" ]]; then
+    echo "private"
+  elif [[ -n ${count} ]]; then
+    echo "public"
+  else
+    echo "unknown"
+  fi
+}
+
+# Prints "public", "private" or "unknown" for an organization (see org_visibility_from_response).
+organization_visibility() {
+  local response
+  response="$(curl -sS --max-time 20 -w '\n%{http_code}' \
+    "https://api.github.com/orgs/$1/repos?type=public&per_page=1" 2>/dev/null)" || {
+    echo "unknown"
+    return
+  }
+  org_visibility_from_response "${response##*$'\n'}" "${response%$'\n'*}" "$(default_group_allows_public "$1")"
+}
+
+# Prints "public", "private" or "unknown" for a target: whether a public repository could run jobs on its
+# runners.
+target_visibility() {
+  if is_org_target "$1"; then organization_visibility "$1"; else repository_visibility "$1"; fi
+}
+
+# Why runners are never registered for a "public" target, for messages.
+public_why() {
+  if is_org_target "$1"; then
+    echo "organization $1 has public repositories, and its Default runner group may let them use these runners. \
+Anyone can open a pull request on a public repository, and its workflow would run as root on this VM. In the \
+organization's Settings > Actions > Runner groups > Default, make sure public repositories aren't allowed, then run \
+this again with GITHUB_TOKEN set so ghrunner can check it."
+  else
+    echo "it is a public repository: anyone can open a pull request there, and on a self-hosted runner its \
+workflow would run as root on this VM. Use GitHub's hosted runners for it."
+  fi
+}
 
 # ---------------------------------------------------------------------------------------------
 # Labels
@@ -200,7 +298,7 @@ recorded_labels() {
   full="$(runner_repository "${directory}")" || return 0
   id="$(runner_config_value "${directory}/.runner" agentId)"
   labels="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/${full}/actions/runners/${id}" |
+    -H "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/$(target_api_path "${full}")/actions/runners/${id}" |
     jq -r '[.labels[] | select(.type == "custom") | .name] | join(",")' || true)"
   [[ -n ${labels} ]] || return 0
   echo "${labels}" >"${directory}/.labels"
@@ -444,8 +542,8 @@ download_runner() {
   echo "${archive}"
 }
 
-# Asks GitHub for a short-lived registration or removal token for one repository ("owner/repo").
-# kind: registration-token | remove-token
+# Asks GitHub for a short-lived registration or removal token for a target. kind: registration-token |
+# remove-token
 runner_token() {
   local full="$1" kind="$2" token
   if [[ -n ${GITHUB_TOKEN:-} ]]; then
@@ -453,19 +551,19 @@ runner_token() {
       -H "Authorization: Bearer ${GITHUB_TOKEN}" \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
-      "https://api.github.com/repos/${full}/actions/runners/${kind}" | jq -r '.token')"
+      "https://api.github.com/$(target_api_path "${full}")/actions/runners/${kind}" | jq -r '.token')"
   else
     local action="New self-hosted runner"
     [[ ${kind} == "remove-token" ]] && action="the runner's Remove button"
-    printf '    Paste a token for %s (Settings > Actions > Runners > %s): ' "${full}" "${action}" >/dev/tty
+    printf '    Paste a token for %s (its Settings > Actions > Runners > %s): ' "$(target_label "${full}")" "${action}" >/dev/tty
     read -r -s token </dev/tty
     printf '\n' >/dev/tty
   fi
-  [[ -n ${token} && ${token} != "null" ]] || die "no ${kind} for ${full}"
+  [[ -n ${token} && ${token} != "null" ]] || die "no ${kind} for $(target_label "${full}")"
   echo "${token}"
 }
 
-# Installs, registers and starts runner number <index> for one repository ("owner/repo"), with its .env
+# Installs, registers and starts runner number <index> for a target, with its .env
 # settings in place before it first starts. Skips a runner that is already registered, so running it
 # again only adds what is missing.
 install_runner() {
@@ -477,8 +575,10 @@ install_runner() {
   labels="$(expected_labels "${slug}" "${index}")"
 
   log "Runner ${name} (labels: ${labels})"
-  [[ "$(repository_visibility "${full}")" != "public" ]] || die "not registering ${name}: ${PUBLIC_REPOSITORY_WHY}"
+  [[ "$(target_visibility "${full}")" != "public" ]] || die "not registering ${name}: $(public_why "${full}")"
   if [[ -f ${directory}/.runner ]]; then
+    target_matches "${full}" "$(runner_repository "${directory}" || true)" ||
+      die "${directory} belongs to $(target_label "$(runner_repository "${directory}" || echo unknown)"); delete those runners first"
     note "already registered"
     return
   fi
@@ -619,10 +719,10 @@ resize_repository() {
   local full="$1" slug index directory name
   local -A present=()
   slug="$(repository_slug "${full}")"
-  log "${full}: ${RUNNER_COUNT} runner(s), stack label ${STACK_LABEL}"
-  if [[ "$(repository_visibility "${full}")" == "public" ]]; then
-    resize_result "${full}" "add, relabel or remove runners" "not done" "${PUBLIC_REPOSITORY_WHY} \
-Remove any runners it has with 'sudo ghrunner delete ${full}'."
+  log "$(target_label "${full}"): ${RUNNER_COUNT} runner(s), stack label ${STACK_LABEL}"
+  if [[ "$(target_visibility "${full}")" == "public" ]]; then
+    resize_result "${full}" "add, relabel or remove runners" "not done" "$(public_why "${full}") \
+Remove any runners it has with 'sudo ghrunner delete $(target_argument "${full}")'."
     return
   fi
   while IFS=$'\t' read -r index directory; do
@@ -672,16 +772,20 @@ decode_unit_name() {
   printf '%b' "$1"
 }
 
-# For a unit named by our conventions, actions.runner.<owner>-<repo>.<prefix>-<repo-lowercase>-<n>.service,
-# prints "<runner name>\t<repo-lowercase>\t<n>". Fails for any other name (renamed or truncated units).
+# For a unit named by our conventions, actions.runner.<owner>-<repo>.<prefix>-<repo-lowercase>-<n>.service
+# (a repository's) or actions.runner.<org>.<prefix>-<org-lowercase>-<n>.service (an organization's),
+# prints "<runner name>\t<slug>\t<n>". Fails for any other name (renamed or truncated units).
 parse_unit_name() {
   local text lower match prefix slug index length
   text="$(decode_unit_name "$1")"
   text="${text#actions.runner.}"
   text="${text%.service}"
   lower="$(tr '[:upper:]' '[:lower:]' <<<"${text}")"
-  # The repository appears twice: after the owner, and inside the runner name. \1 makes them agree.
-  match="$(sed -nE 's/^[^.]*-(.+)\.([^.]*)-\1-([0-9]+)$/\2\t\1\t\3/p' <<<"${lower}")"
+  # The slug appears twice: as the scope (the organization, or the repository after its owner), and inside
+  # the runner name. \1 makes them agree. The organization form first: an organization with a dash in its
+  # name would otherwise read as owner-repo.
+  match="$(sed -nE 's/^([^.]+)\.([^.]*)-\1-([0-9]+)$/\2\t\1\t\3/p' <<<"${lower}")"
+  [[ -n ${match} ]] || match="$(sed -nE 's/^[^.]*-(.+)\.([^.]*)-\1-([0-9]+)$/\2\t\1\t\3/p' <<<"${lower}")"
   [[ -n ${match} ]] || return 1
   IFS=$'\t' read -r prefix slug index <<<"${match}"
   length=$((${#prefix} + ${#slug} + ${#index} + 2))
@@ -960,12 +1064,14 @@ check_public_repositories() {
   local full public=""
   while read -r full; do
     [[ -n ${full} ]] || continue
-    if [[ "$(repository_visibility "${full}")" == "public" ]]; then public="${public:+${public}, }${full}"; fi
+    if [[ "$(target_visibility "${full}")" == "public" ]]; then
+      public="${public:+${public}, }$(target_label "${full}")"
+    fi
   done < <(repositories_with_runners)
   if [[ -n ${public} ]]; then
-    record FAIL "Private repositories" "public, remove their runners: ${public} (sudo ghrunner delete <repo>)"
+    record FAIL "Private repositories" "public repositories can use runners of: ${public} (see 'Private repositories' in the runner README)"
   else
-    record PASS "Private repositories" "every repository with runners here is private"
+    record PASS "Private repositories" "only private repositories can use the runners here"
   fi
 }
 
@@ -988,20 +1094,35 @@ create_runner_user() {
   mv "${sudoers}.new" "${sudoers}"
 }
 
+# Prints the targets setup sizes, once each: RUNNER_REPOS's, plus every target with runners here. With
+# neither (a new VM), DEFAULT_RUNNER_REPOS. So a target you deleted isn't added back when setup runs
+# again (doctor --fix, self-update).
+setup_targets() {
+  local item target existing
+  local -a items requested=()
+  IFS=',' read -r -a items <<<"${RUNNER_REPOS}"
+  for item in "${items[@]}"; do
+    [[ -n ${item} ]] || continue
+    target="$(runner_target "${item}")" || exit 1
+    requested+=("${target}")
+  done
+  existing="$(repositories_with_runners)"
+  if ((${#requested[@]} == 0)) && [[ -z ${existing} ]]; then
+    target="$(runner_target "${DEFAULT_RUNNER_REPOS}")" || exit 1
+    requested=("${target}")
+  fi
+  { printf '%s\n' "${requested[@]}"; echo "${existing}"; } | sed '/^$/d' | sort -fu
+}
+
 # hostctl hook "setup": creates the runner user, sizes the runners for this machine (adds, relabels and
-# removes them, for RUNNER_REPOS and every repository already here), and updates every runner's .env.
+# removes them, for setup_targets), and updates every runner's .env.
 runner_setup() {
-  local repository full
-  local -a repositories requested=()
+  local full
+  local -a repositories
   create_runner_user
   resolve_runner_settings
-  note "$(memory_gb) GB, $(cpu_count) cores: ${RUNNER_COUNT} runner(s) per repository, stack label ${STACK_LABEL}"
-  IFS=',' read -r -a repositories <<<"${RUNNER_REPOS}"
-  for repository in "${repositories[@]}"; do
-    full="$(full_repository_name "${repository}")" || exit 1
-    requested+=("${full}")
-  done
-  mapfile -t repositories < <({ printf '%s\n' "${requested[@]}"; repositories_with_runners; } | sort -fu)
+  note "$(memory_gb) GB, $(cpu_count) cores: ${RUNNER_COUNT} runner(s) per target, stack label ${STACK_LABEL}"
+  mapfile -t repositories < <(setup_targets)
   for full in "${repositories[@]}"; do
     resize_repository "${full}"
   done

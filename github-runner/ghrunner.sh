@@ -30,14 +30,35 @@ PROGRAM="ghrunner"
 # add / delete
 # ---------------------------------------------------------------------------------------------
 
-# ghrunner add <repo> [count]: registers runners 1..count for a repository, with the same folders,
-# names and labels as setup-runner.sh. Existing runners are kept, so this also tops a repository up.
+# Turns the target arguments of add, delete and resize into a target and the arguments left: prints
+# "<target>" then each remaining argument, one per line. "--org <org>" (or "org:<org>") names an
+# organization; anything else, a repository.
+target_and_rest() {
+  local target
+  if [[ ${1:-} == "--org" ]]; then
+    [[ -n ${2:-} ]] || die "--org needs the organization's name"
+    target="$(runner_target "org:$2")" || exit 1
+    shift 2
+  else
+    target="$(runner_target "$1")" || exit 1
+    shift
+  fi
+  printf '%s\n' "${target}" "$@"
+}
+
+# ghrunner add <repo> | --org <org> [count]: registers runners 1..count for a repository or an
+# organization, with the same folders, names and labels as setup. Existing runners are kept, so this also
+# tops one up.
 add() {
   require_root
-  [[ $# -ge 1 && $# -le 2 ]] || die "usage: ghrunner add <repo> [count]"
   local full archive index
-  full="$(full_repository_name "$1")" || exit 1
-  RUNNER_COUNT="${2:-${RUNNER_COUNT}}"
+  local -a rest
+  [[ $# -ge 1 ]] || die "usage: ghrunner add <repo> | --org <org> [count]"
+  mapfile -t rest < <(target_and_rest "$@")
+  ((${#rest[@]} >= 1)) || exit 1
+  full="${rest[0]}"
+  ((${#rest[@]} <= 2)) || die "usage: ghrunner add <repo> | --org <org> [count]"
+  RUNNER_COUNT="${rest[1]:-${RUNNER_COUNT}}"
   [[ ${RUNNER_COUNT} =~ ^([1-9]|auto)$ ]] || die "count must be 1 to 9"
   id "${RUNNER_USER}" >/dev/null 2>&1 || die "there is no ${RUNNER_USER} user: run setup-runner.sh first"
   resolve_runner_settings
@@ -54,19 +75,23 @@ add() {
   status
 }
 
-# ghrunner delete <repo>: stops, uninstalls and unregisters every runner of a repository, then deletes
-# their folders. Runners are found by the gitHubUrl in their .runner file, not by folder name.
+# ghrunner delete <repo> | --org <org>: stops, uninstalls and unregisters every runner of a repository or
+# organization, then deletes their folders. Runners are found by the gitHubUrl in their .runner file, not
+# by folder name.
 delete() {
   require_root
-  [[ $# -eq 1 ]] || die "usage: ghrunner delete <repo>"
   local full directory runner_full busy deleted=0
-  full="$(full_repository_name "$1")" || exit 1
+  local -a rest
+  [[ $# -ge 1 ]] || die "usage: ghrunner delete <repo> | --org <org>"
+  mapfile -t rest < <(target_and_rest "$@")
+  ((${#rest[@]} == 1)) || die "usage: ghrunner delete <repo> | --org <org>"
+  full="${rest[0]}"
   busy="$(busy_units)"
   for directory in "${RUNNER_HOME}"/*/; do
     directory="${directory%/}"
     [[ -f ${directory}/.runner ]] || continue
     runner_full="$(runner_repository "${directory}")" || continue
-    repository_matches "$1" "${runner_full}" || continue
+    target_matches "${full}" "${runner_full}" || continue
     log "Deleting $(basename "${directory}") (${runner_full})"
     if [[ -f ${directory}/.service ]] && unit_in_list "$(<"${directory}/.service")" "${busy}"; then
       note "it is running a job; stopping it cancels the job"
@@ -75,7 +100,7 @@ delete() {
     note "unregistered and its folder removed"
     deleted=$((deleted + 1))
   done
-  ((deleted > 0)) || die "no runners for ${full} on this machine"
+  ((deleted > 0)) || die "no runners for $(target_label "${full}") on this machine"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -97,18 +122,18 @@ resize_report() {
   return 1
 }
 
-# ghrunner resize [repo]: after the VM changes size, matches every repository's runners (or one
-# repository's) to what the machine fits now: adds runners, fixes the stack label, and removes runners
+# ghrunner resize [<repo> | --org <org>]: after the VM changes size, matches every target's runners (or
+# one target's) to what the machine fits now: adds runners, fixes the stack label, and removes runners
 # above the count. Whatever it can't do is listed with why and how, and it exits 1.
 resize() {
   require_root
-  [[ $# -le 1 ]] || die "usage: ghrunner resize [repo]"
   local full
-  local -a repositories=()
+  local -a repositories=() rest
   id "${RUNNER_USER}" >/dev/null 2>&1 || die "there is no ${RUNNER_USER} user: run setup-runner.sh first"
-  if [[ $# -eq 1 ]]; then
-    full="$(full_repository_name "$1")" || exit 1
-    repositories=("${full}")
+  if [[ $# -ge 1 ]]; then
+    mapfile -t rest < <(target_and_rest "$@")
+    ((${#rest[@]} == 1)) || die "usage: ghrunner resize [<repo> | --org <org>]"
+    repositories=("${rest[0]}")
   else
     mapfile -t repositories < <(repositories_with_runners)
   fi
@@ -118,7 +143,7 @@ resize() {
   fi
   resolve_runner_settings
   log "This machine: $(memory_gb) GB, $(cpu_count) cores"
-  note "fits ${RUNNER_COUNT} runner(s) per repository; stack label ${STACK_LABEL}"
+  note "fits ${RUNNER_COUNT} runner(s) per repository or organization; stack label ${STACK_LABEL}"
   for full in "${repositories[@]}"; do
     resize_repository "${full}"
   done
@@ -284,21 +309,23 @@ usage() {
   cat <<'EOF' || true
 Usage: ghrunner <command> [arguments]
 
-Commands              What it does                                                     Needs sudo
-  add <repo> [count]  register runners 1..count for a repository (count: auto)         yes
-  delete <repo>       stop, unregister and remove a repository's runners               yes
-  resize [repo]       after a VM resize: add, relabel or remove runners to fit         yes
-  restart [runner...] start runners that stopped; or restart these (not mid-job)       yes
-  status              each runner: service, idle or busy, current job                  no
-  stats [days]        jobs, results and durations (default 7 days), disk, memory       no
-  help                this text                                                        no
+Commands                    What it does                                                     Needs sudo
+  add <target> [count]      register runners 1..count for a target (count: auto)             yes
+  delete <target>           stop, unregister and remove a target's runners                   yes
+  resize [target]           after a VM resize: add, relabel or remove runners to fit         yes
+  restart [runner...]       start runners that stopped; or restart these (not mid-job)       yes
+  status                    each runner: service, idle or busy, current job                  no
+  stats [days]              jobs, results and durations (default 7 days), disk, memory       no
+  help                      this text                                                        no
 
 For the whole host (these run hostctl): doctor [--fix], audit [--accept], update, prune, version,
 self-update.
 
-<repo> is "repo" (owner: GITHUB_OWNER, default Sna-ke) or "owner/repo", e.g. example-org/example-app.
-add, delete and resize get tokens from GITHUB_TOKEN (fine-grained, Administration: read and write;
-never stored) or ask you to paste one:  sudo --preserve-env=GITHUB_TOKEN ghrunner add example-app
+<target> is a repository, "repo" (owner: GITHUB_OWNER, default Sna-ke) or "owner/repo", or an
+organization, "--org <org>": its runners serve every private repository in it.
+add, delete and resize get tokens from GITHUB_TOKEN (fine-grained, never stored; a repository needs
+Administration: read and write, an organization Self-hosted runners: read and write) or ask you to
+paste one:  sudo --preserve-env=GITHUB_TOKEN ghrunner add --org example-org
 EOF
 }
 

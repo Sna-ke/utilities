@@ -61,16 +61,47 @@ Whatever it can't do, it lists under "Still to do" with the reason and how to fi
 `ghrunner add <repo> <count>`. To keep a different count, set `RUNNER_COUNT` when running it. Running
 `setup-runner.sh` again does the same as `resize`, for `RUNNER_REPOS` and every repository already on the machine.
 
+## Repository or organization runners
+
+Runners serve a **target**: one repository, or a GitHub organization.
+
+| | Repository runners | Organization runners |
+| --- | --- | --- |
+| Serve | One repository | Every private repository in the organization, whichever has jobs waiting |
+| Where your repositories live | Your personal account, or an organization | An organization (a free one is fine) |
+| `ghrunner` target | `GroundCore` or `owner/repo` | `--org <org>` |
+| Labels | `<repo>-ci`, `<repo>-stack` | `<org>-ci`, `<org>-stack` |
+| Token (fine-grained) | Resource owner: you. Repository permission **Administration: Read and write** | Resource owner: the organization. Organization permission **Self-hosted runners: Read and write** |
+| Several repositories on one VM | Each gets its own runners (sized separately, so the VM can be oversubscribed) | They share the runners |
+
+Pick organization runners when more than one repository builds on this VM. A personal account can't share
+runners between its repositories; that's GitHub's rule, not this tool's. To move from repository runners to an
+organization, see [Moving to organization runners](#moving-to-organization-runners).
+
+### Private repositories
+
+A public repository on a self-hosted runner would let anyone's pull request run as root on this VM, so `ghrunner`
+refuses:
+
+| Target | Refused when | `hostctl doctor` |
+| --- | --- | --- |
+| Repository | It's public | FAIL |
+| Organization | It has public repositories, unless `GITHUB_TOKEN` shows its **Default** runner group doesn't allow public repositories (GitHub's default) | FAIL; run `add` or `resize` with `GITHUB_TOKEN` set to confirm the group's setting |
+
 ## Run it
 
 1. Create the VM (Ubuntu 24.04, with your SSH key). Use it for nothing else you'd mind CI code reaching: runners
    run whatever is pushed to a branch, with Docker and sudo, which are root.
 2. Have a GitHub token ready, or plan to paste tokens as you go:
-   1. **A token (recommended).** On GitHub: Settings > Developer settings > Fine-grained tokens. Choose only the
-      repositories the runners serve, the permission Administration: Read and write, and a 7-day expiry. Delete the
-      token when you're done.
+   1. **A token (recommended).** On GitHub: Settings > Developer settings > Fine-grained tokens, with a 7-day
+      expiry. Delete it when you're done.
+
+      | Target | Resource owner | Repository access | Permission |
+      | --- | --- | --- | --- |
+      | Repositories | You | Only the repositories the runners serve | Repository: Administration: Read and write |
+      | Organization | The organization | (none needed) | Organization: Self-hosted runners: Read and write |
    2. **Paste as you go.** Press Enter when asked for a token. For each runner, setup asks for a registration token
-      from the repository's Settings > Actions > Runners > New self-hosted runner page. Each lasts an hour.
+      from the repository's or organization's Settings > Actions > Runners > New runner page. Each lasts an hour.
 3. Log in to the VM as your admin user and run:
 
    ```sh
@@ -78,18 +109,32 @@ Whatever it can't do, it lists under "Still to do" with the reason and how to fi
    ```
 
    It asks for the token, then the host questions (SSH port, Pushover; see the [host tools](../host/README.md#install)).
-   To serve more repositories: `curl ... | sudo RUNNER_REPOS=GroundCore,mealplan bash -s -- github-runner`.
+   With no `RUNNER_REPOS`, a new VM serves GroundCore. To choose:
+
+   | Serve | Run with |
+   | --- | --- |
+   | An organization | `curl ... \| sudo RUNNER_REPOS=org:example-org bash -s -- github-runner` |
+   | Several repositories | `curl ... \| sudo RUNNER_REPOS=GroundCore,mealplan bash -s -- github-runner` |
+
+   `RUNNER_REPOS` only adds. Running setup again (`doctor --fix`, `self-update`) keeps what's on the VM and never
+   brings back a target you deleted.
 4. If setup says a reboot is needed, run `sudo reboot`. The runners come back by themselves.
-5. In each repository, set the Actions variables its CI reads. For GroundCore, see its `deploy/ci-runner.md`.
+5. In each repository, set the Actions variables its CI reads (repository variables: on GitHub Free, private
+   repositories can't read organization variables). For GroundCore, see its `deploy/ci-runner.md`:
+
+   | Variable | Repository runners | Organization runners |
+   | --- | --- | --- |
+   | `CI_RUNNER` | `<repo>-ci` | `<org>-ci` |
+   | `CI_STACK_RUNNER` | `<repo>-stack` | `<org>-stack` |
 6. Check the host with `hostctl doctor` and the runners with `ghrunner status`.
 
 ## `ghrunner`
 
 | Command | What it does | sudo |
 | --- | --- | --- |
-| `ghrunner add <repo> [count]` | Registers runners 1 to `count` for a repository, with the usual folders, names and labels. `count` defaults to the Sizing rule above. Runners that exist are kept | Yes |
-| `ghrunner delete <repo>` | Stops, uninstalls and unregisters that repository's runners, then deletes their folders | Yes |
-| `ghrunner resize [repo]` | After a VM resize: adds, relabels and removes runners to match the Sizing rule. Lists anything it couldn't do, with why and how, and exits 1 (see Resizing the VM) | Yes |
+| `ghrunner add <repo> [count]` <br> `ghrunner add --org <org> [count]` | Registers runners 1 to `count` for a repository or an organization, with the usual folders, names and labels. `count` defaults to the Sizing rule above. Runners that exist are kept | Yes |
+| `ghrunner delete <repo>` <br> `ghrunner delete --org <org>` | Stops, uninstalls and unregisters that target's runners, then deletes their folders | Yes |
+| `ghrunner resize [<repo> \| --org <org>]` | After a VM resize: adds, relabels and removes runners to match the Sizing rule. Lists anything it couldn't do, with why and how, and exits 1 (see Resizing the VM) | Yes |
 | `ghrunner restart [runner...]` | No names: starts every runner that isn't running. With names (as `status` shows them): restarts those, skipping any in the middle of a job. Then shows the status | Yes |
 | `ghrunner status` | Each runner: service state, idle or busy, and the job it is running | No |
 | `ghrunner stats [days]` | From the journal, for the last 7 days or `days`: jobs started and completed, results and average time, per runner and per repository. Then disk use of `/` and Docker, memory, swap, the last clean-up and the last reboot | No |
@@ -102,6 +147,7 @@ cover the whole host (see the [host tools](../host/README.md#hostctl)).
 `resize` get tokens from `GITHUB_TOKEN`, or ask you to paste one. For example:
 
 ```sh
+sudo --preserve-env=GITHUB_TOKEN ghrunner add --org example-org
 sudo --preserve-env=GITHUB_TOKEN ghrunner add example-org/example-app 2
 sudo ghrunner delete example-app
 ghrunner stats 30
@@ -119,7 +165,7 @@ the journal, which needs sudo or membership of the `adm` group (Ubuntu's default
 | Runner services | All active | Yes (starts them; or `sudo ghrunner restart`) |
 | Runner restarts | Every runner service restarts by itself after a crash | Yes |
 | Sizing | Runners and labels fit the machine | Yes (runs `resize`) |
-| Private repositories | No runner serves a public repository (a pull request there would run as root here) | No: `sudo ghrunner delete <repo>` |
+| Private repositories | No public repository can use the runners (see Private repositories) | No: `sudo ghrunner delete <target>`, or fix the organization's Default runner group |
 | Tool locations | The tool cache exists, and every runner's `.env` is set | Yes |
 
 ## When a runner stops
@@ -144,6 +190,37 @@ the journal, which needs sudo or membership of the `adm` group (Ubuntu's default
 | --- | --- |
 | `sudo bash /usr/local/lib/hostctl/github-runner/setup-runner.sh status` | Same as `ghrunner status` |
 | `sudo bash /usr/local/lib/hostctl/github-runner/setup-runner.sh remove` | Unregisters every runner on this VM. Run it before deleting the VM, or GitHub keeps them listed as offline for 14 days |
+
+## Moving to organization runners
+
+For moving repositories from your personal account into an organization so they share runners. CI keeps working
+on GitHub's runners while you do this (step 3 removes the variables that point at the runners).
+
+1. **Update the VM first:** `sudo hostctl self-update`. Organization runners need version 2.4.0 or later.
+2. **Create the organization:** github.com > your picture > Your organizations > New organization > Free.
+3. **Point CI at GitHub's runners for now.** In each repository with runners: Settings > Secrets and variables >
+   Actions > Variables: delete `CI_RUNNER` and `CI_STACK_RUNNER`.
+4. **Remove the repository runners, before moving the repositories** (afterwards, GitHub's API can't reach them at
+   the old address). On the VM, once `ghrunner status` shows them idle, for each repository:
+   `sudo ghrunner delete GroundCore`.
+5. **Move each repository:** its Settings > General > Danger Zone > Transfer > the organization. Secrets, deploy
+   keys and webhooks move with it; GitHub redirects the old address.
+6. **Check the organization's runner group:** the organization's Settings > Actions > Runner groups > Default.
+   Repository access: all repositories; public repositories: not allowed (both are GitHub's defaults).
+7. **Make a token:** Settings > Developer settings > Fine-grained tokens > Generate. Resource owner: the
+   organization. Organization permissions: Self-hosted runners: Read and write. Expiry: 7 days. If the
+   organization isn't offered as resource owner, allow fine-grained tokens in the organization's Settings >
+   Personal access tokens.
+8. **Add the organization's runners** on the VM:
+
+   ```sh
+   read -rsp "Token: " GITHUB_TOKEN && export GITHUB_TOKEN
+   sudo --preserve-env=GITHUB_TOKEN ghrunner add --org example-org
+   ```
+9. **Point CI back at the runners.** In each repository, add the variables again, now with the organization's
+   labels: `CI_RUNNER` = `example-org-ci`, `CI_STACK_RUNNER` = `example-org-stack`.
+10. **Update your clones:** `git remote set-url origin git@github.com:example-org/<repo>.git`.
+11. **Check:** push a commit; the run's log shows "Runner name: <host>-example-org-…". Then `sudo hostctl doctor`.
 
 ## Moving to a new VM
 
