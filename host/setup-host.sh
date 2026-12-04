@@ -390,7 +390,9 @@ install_docker() {
 # Docker daemon restarts (the weekly update). Container logs are capped.
 configure_docker_daemon() {
   log "Configuring the Docker daemon"
-  local settings='{"ip":"127.0.0.1","live-restore":true,"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+  # New networks come from 10.100.0.0/16 in /24s (256): Docker's default pools hold about 31, and a
+  # GroundCore stack with its apps uses about 29.
+  local settings='{"ip":"127.0.0.1","live-restore":true,"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"default-address-pools":[{"base":"10.100.0.0/16","size":24}]}'
   local file=/etc/docker/daemon.json
   mkdir -p /etc/docker
   if [[ -s ${file} ]]; then
@@ -405,7 +407,7 @@ configure_docker_daemon() {
   fi
   mv "${file}.new" "${file}"
   systemctl restart docker
-  note "published ports default to 127.0.0.1; containers survive Docker restarts; logs capped at 30 MB each"
+  note "published ports default to 127.0.0.1; containers survive Docker restarts; logs capped at 30 MB each; 256 networks available"
 }
 
 # Prints "full" when a component wants volumes pruned too (CI), else "images" (never volumes: on a
