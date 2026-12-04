@@ -7,6 +7,7 @@ raises it and adds a line here, newest first; CI checks both.
 
 | Version | Date | Changes |
 | --- | --- | --- |
+| 2.4.1 | 2026-12-04 | Adding a runner no longer prints "Unable to locate package libicu80…75": the runner's own `installdependencies.sh` tries ICU versions newest first. Its output now shows only when it fails |
 | 2.4.0 | 2026-12-04 | Organization runners: `ghrunner add/delete/resize --org <org>` (and `RUNNER_REPOS=org:<org>`) register runners every private repository in a GitHub organization shares, labelled `<org>-ci` and `<org>-stack`. `ghrunner` refuses an organization with public repositories unless `GITHUB_TOKEN` shows its Default runner group keeps them out. Setup no longer adds GroundCore back on a VM that already has runners. README: choosing repository or organization runners, and moving to organization runners |
 | 2.3.1 | 2026-12-04 | Docker hands out networks from 10.100.0.0/16 in /24s (256), not its default pools (about 31): a GroundCore stack with MealPlan uses about 29. Existing networks keep their addresses; new ones use the pool |
 | 2.3.0 | 2026-12-03 | Runners restart by themselves after a crash (a systemd drop-in: after 30 seconds; after 4 failures in 15 minutes systemd stops and `hostctl unit-failed` sends a Pushover alert and a login notice). `ghrunner restart` starts stopped runners, or restarts named ones unless they're running a job. `doctor --fix` starts stopped runners and adds the restart policy to existing ones |

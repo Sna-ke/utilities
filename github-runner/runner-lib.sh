@@ -585,9 +585,20 @@ install_runner() {
   install -d -o "${RUNNER_USER}" -g "${RUNNER_USER}" "${directory}"
   tar -xzf "${archive}" -C "${directory}"
   chown -R "${RUNNER_USER}:${RUNNER_USER}" "${directory}"
-  "${directory}/bin/installdependencies.sh" >/dev/null
+  install_runner_dependencies "${directory}"
   register_runner "${directory}" "${full}" "${name}" "${labels}"
   note "registered and running"
+}
+
+# Runs the runner's own installdependencies.sh quietly. It looks for the ICU library newest first, so
+# apt prints "Unable to locate package libicu80", 79... before finding the one Ubuntu has; that's
+# normal. Its output is shown only when it fails.
+install_runner_dependencies() {
+  local output
+  if ! output="$("$1/bin/installdependencies.sh" 2>&1)"; then
+    printf '%s\n' "${output}" | tail -n 30 >&2
+    die "the runner's installdependencies.sh failed (above)"
+  fi
 }
 
 # Registers the runner in <directory> with GitHub under <name> and <labels>, records the labels, puts its
