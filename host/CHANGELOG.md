@@ -7,6 +7,7 @@ raises it and adds a line here, newest first; CI checks both.
 
 | Version | Date | Changes |
 | --- | --- | --- |
+| 2.3.1 | 2026-12-04 | Docker hands out networks from 10.100.0.0/16 in /24s (256), not its default pools (about 31): a GroundCore stack with MealPlan uses about 29. Existing networks keep their addresses; new ones use the pool |
 | 2.3.0 | 2026-12-03 | Runners restart by themselves after a crash (a systemd drop-in: after 30 seconds; after 4 failures in 15 minutes systemd stops and `hostctl unit-failed` sends a Pushover alert and a login notice). `ghrunner restart` starts stopped runners, or restarts named ones unless they're running a job. `doctor --fix` starts stopped runners and adds the restart policy to existing ones |
 | 2.2.1 | 2026-12-02 | The audit no longer reports container image layers under `/var/lib/containerd` (Docker's containerd image store) as new setuid programs. A failed audit check ends with its own message instead of a second "line … failed" error. `doctor` says when the installed version came from a branch ahead of main, instead of "newer on main". Includes 2.0.1 |
 | 2.2.0 | 2026-11-29 | Portainer reaches nodes at their public addresses instead of an OVH vRack (not offered on the VPS range): no private-network setup or netplan file. Each agent lets in only the server's address; `set-server` moves nodes to a new server. The server goes on its own VM, not the runner VM |
